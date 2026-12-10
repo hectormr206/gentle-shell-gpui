@@ -5,7 +5,7 @@
 // Agent text is untrusted: it only ever reaches the page as text nodes.
 
 import { h, append, icon, s } from './dom.js';
-import { markdown, setCopyLabels } from './rich.js';
+import { markdown, setCopyLabels, useWords } from './rich.js';
 import { surface, snapshotOf, eventMessage, kindName, diffBlock } from './surfaces.js';
 
 // Absent when the unit tests import the pure helpers below; they give their
@@ -28,6 +28,125 @@ function ui(name, vars = {}) {
   const text = (words || botTexts)?.[`phone.ui.${name}`] ?? name;
   return Object.entries(vars).reduce((out, [k, v]) => out.replaceAll(`{${k}}`, String(v)), text);
 }
+// A count's words: the catalog's `<name>_one` for one, `<name>_many` for any
+// other, as `need_one` and `need_many`; `{n}` is the count.
+function uiCount(name, n, vars = {}) {
+  return ui(`${name}_${n === 1 ? 'one' : 'many'}`, { n: Number(n).toLocaleString(botLang), ...vars });
+}
+
+// The catalogs the host put in the page, by language; null in an older shell
+// an installed app may still have cached during an update.
+const catalogs = (() => {
+  const source = globalThis.document?.getElementById('bot-text');
+  return source ? JSON.parse(source.textContent) : null;
+})();
+// The language the catalog answers in; screens in it say so (`lang`), so a
+// screen reader pronounces them right.
+let botLang = 'en';
+let botTexts = null;
+
+// The language this phone reads in, as chosen in Settings and kept on it:
+// `system` (the phone's own) or a language code.
+export const LANGUAGE_KEY = 'gentle-shell-language';
+export const SYSTEM_LANGUAGE = 'system';
+// Where the page leaves its language for the service worker (`sw.js`), which
+// draws the notifications and can't read `localStorage`.
+export const LANGUAGE_CACHE = 'gentle-shell-language';
+
+// The language `choice` reads in: itself when the catalogs have it, else the
+// first of the phone's `languages` they have (`es-MX` reads in Spanish), else English.
+export function pickLanguage(choice, languages, available) {
+  for (const tag of [choice, ...(Array.isArray(languages) ? languages : [])]) {
+    const code = String(tag || '').toLowerCase().split(/[-_]/)[0];
+    if (available.includes(code)) return code;
+  }
+  return 'en';
+}
+
+// The choice this phone keeps; storage that is missing or blocked follows the phone.
+export function savedLanguage(storage = globalThis.localStorage) {
+  try {
+    return storage?.getItem(LANGUAGE_KEY) || SYSTEM_LANGUAGE;
+  } catch {
+    return SYSTEM_LANGUAGE;
+  }
+}
+
+// Keeps `choice` on this phone (`system` forgets it). False when the phone won't.
+export function saveLanguage(choice, storage = globalThis.localStorage) {
+  try {
+    if (choice === SYSTEM_LANGUAGE) storage.removeItem(LANGUAGE_KEY);
+    else storage.setItem(LANGUAGE_KEY, choice);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Reads in `choice` from now on: the catalog, `<html lang>`, the code block's
+// words and the language the service worker draws notifications in.
+function useLanguage(choice) {
+  if (!catalogs) return;
+  const phone = navigator.languages?.length ? navigator.languages : [navigator.language];
+  botLang = pickLanguage(choice, phone, Object.keys(catalogs));
+  botTexts = { ...catalogs.en, ...catalogs[botLang] };
+  document.documentElement.lang = botLang;
+  setCopyLabels({ copy: ui('copy_code'), copied: ui('copied') });
+  rememberForWorker(botLang);
+}
+
+// Leaves `code` for the service worker, so a notification reads in the app's
+// language. False on a phone with no Cache API: the worker follows the phone.
+export async function rememberForWorker(code, cacheStorage = globalThis.caches) {
+  try {
+    if (!cacheStorage) return false;
+    const cache = await cacheStorage.open(LANGUAGE_CACHE);
+    await cache.put('language', new Response(code, { headers: { 'content-type': 'text/plain' } }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// The errors and endings the host words the same way every time, in the
+// phone's language; a message not here is shown as received.
+const SERVER_ERRORS = [
+  [/^the request took too long$/, () => ui('server_slow')],
+  [/^too many large requests at once$/, () => ui('server_busy')],
+  [/^(?:not found|no such API)$/, () => ui('server_not_found')],
+  [/^notifications are not available$/, () => ui('server_no_push')],
+  [/^the phone reads only the profiles$/, () => ui('server_profiles_only')],
+  [/^the phone applies a profile to its session only$/, () => ui('server_profile_session')],
+  [/^machine and session are needed$/, () => ui('server_need_session')],
+  [/^that question was answered or replaced; open the session$/, () => ui('server_question_gone')],
+  [/^the session did not answer the request$/, () => ui('server_session_silent')],
+  [/^the session refused the request$/, () => ui('server_session_refused')],
+  [/^(?:the machine|this machine's server) did not answer$/, () => ui('server_machine_silent')],
+  [/^there is no machine .+$/, () => ui('server_no_machine')],
+  [/^the connection to the machine closed$/, () => ui('server_connection_closed')],
+  [/^the session's agent restarted$/, () => ui('server_agent_restarted')],
+  [/^the session's agent stopped$/, () => ui('server_agent_stopped')],
+  [/^the agent exited with code (-?\d+)$/, (m) => ui('server_agent_exited', { code: m[1] })],
+  [/^the agent was stopped by a signal$/, () => ui('server_agent_signal')],
+  [/^the agent's output ended$/, () => ui('server_agent_output')],
+  [/^(.+) is not reachable$/, (m) => ui('server_unreachable', { name: m[1] })],
+  [/^(.+) did not send the session$/, (m) => ui('server_no_session', { name: m[1] })],
+  [/^(.+) is not offered to the phone$/, (m) => ui('server_not_offered', { method: m[1] })],
+];
+
+// A server-made message in the phone's language when its words are known.
+export function serverError(message) {
+  const text = String(message ?? '');
+  for (const [pattern, say] of SERVER_ERRORS) {
+    const match = pattern.exec(text);
+    if (match) return say(match);
+  }
+  return text;
+}
+
+useLanguage(savedLanguage());
+// Surfaces drawn inside markdown (a Mermaid diagram) and its own labels.
+useWords(ui);
 
 // ---------------------------------------------------------------------------
 // Formatting
@@ -47,30 +166,26 @@ function firstLine(text, max = 120) {
   return clip(String(text || '').trim().split('\n')[0] || '', max);
 }
 
-function plural(n, one, many = `${one}s`) {
-  return `${n.toLocaleString()} ${n === 1 ? one : many}`;
-}
-
 // A unix-ms time a Date can hold; anything else reads as an unknown time.
 export function validTime(ms) {
   return typeof ms === 'number' && Number.isFinite(ms) && Math.abs(ms) <= 8.64e15;
 }
-const UNKNOWN_TIME = 'unknown time';
+const unknownTime = () => ui('unknown_time');
 
 export function ago(ms) {
-  if (!validTime(ms)) return UNKNOWN_TIME;
+  if (!validTime(ms)) return unknownTime();
   const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
-  if (s < 10) return 'now';
-  if (s < 60) return `${s}s`;
+  if (s < 10) return ui('time_now');
+  if (s < 60) return ui('time_s', { n: s });
   const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m`;
+  if (m < 60) return ui('time_m', { n: m });
   const hours = Math.floor(m / 60);
-  if (hours < 24) return `${hours}h`;
-  return `${Math.floor(hours / 24)}d`;
+  if (hours < 24) return ui('time_h', { n: hours });
+  return ui('time_d', { n: Math.floor(hours / 24) });
 }
 
 function clock(ms) {
-  if (!validTime(ms)) return UNKNOWN_TIME;
+  if (!validTime(ms)) return unknownTime();
   const at = new Date(ms);
   const time = at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   if (at.toDateString() === new Date().toDateString()) return time;
@@ -79,10 +194,10 @@ function clock(ms) {
 
 function elapsed(ms) {
   const s = Math.max(0, Math.floor(ms / 1000));
-  if (s < 60) return `${s}s`;
+  if (s < 60) return ui('time_s', { n: s });
   const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ${s % 60}s`;
-  return `${Math.floor(m / 60)}h ${m % 60}m`;
+  if (m < 60) return ui('time_ms', { m, s: s % 60 });
+  return ui('time_hm', { h: Math.floor(m / 60), m: m % 60 });
 }
 
 // "Last seen 10:02", or nothing for a machine that never answered.
@@ -140,7 +255,7 @@ function hostMachine() {
   return (state.machines || []).find((m) => m.host) || null;
 }
 function hostName() {
-  return hostMachine()?.name || 'the host';
+  return hostMachine()?.name || ui('the_host');
 }
 function findSession(machineId, sessionId) {
   const machine = (state.machines || []).find((m) => m.id === machineId) || null;
@@ -254,10 +369,10 @@ function showBanner() {
   let text = null;
   if (isStale()) {
     text = state.machines
-      ? `Disconnected from ${hostName()}. Reconnecting…`
-      : "Can't reach the host. Retrying…";
+      ? ui('banner_disconnected', { host: hostName() })
+      : ui('banner_no_host');
   } else if (view?.streamDown?.()) {
-    text = 'Lost this session’s live updates. Reconnecting…';
+    text = ui('banner_stream_lost');
   }
   banner.hidden = !text;
   banner.replaceChildren(...(text ? [icon('off'), h('span', {}, text)] : []));
@@ -274,7 +389,7 @@ async function request(url, body) {
       ? { headers: { accept: 'application/json' } }
       : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   } catch {
-    throw new Error(`Couldn't reach ${hostName()}. Check the connection and try again.`);
+    throw new Error(ui('error_unreachable', { host: hostName() }));
   }
   let data = null;
   try {
@@ -283,7 +398,7 @@ async function request(url, body) {
     // An empty or non-JSON body; the status says the rest.
   }
   if (!response.ok || data?.success === false || data?.error || data?.type === 'error') {
-    const error = new Error(data?.error || data?.message || `${hostName()} answered ${response.status} ${response.statusText}`.trim());
+    const error = new Error(serverError(data?.error || data?.message) || ui('error_status', { host: hostName(), status: `${response.status} ${response.statusText}`.trim() }));
     error.status = response.status;
     error.refused = response.ok && typeof data?.error === 'string';
     throw error;
@@ -295,7 +410,7 @@ async function request(url, body) {
 // session: its `data`, or the extension's refusal as the error.
 async function desktop(machine, session, method, params = {}) {
   const answer = await request('api/desktop', { machine, session, method, params });
-  if (answer?.ok === false) throw new Error(answer.error?.message || answer.error?.code || `${method} failed`);
+  if (answer?.ok === false) throw new Error(answer.error?.message || answer.error?.code || ui('method_failed', { method }));
   return answer?.data ?? null;
 }
 
@@ -338,7 +453,7 @@ export function openSheet(title, content, { full = false, footer = null } = {}) 
   const heading = h('h2', { tabindex: '-1' }, title);
   const shell = h('section', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
     h('span', { class: 'grab', 'aria-hidden': 'true' }),
-    h('header', {}, heading, h('button', { class: 'iconbtn', type: 'button', 'aria-label': 'Close', onclick: close }, icon('x'))),
+    h('header', {}, heading, h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('close'), onclick: close }, icon('x'))),
     body);
   // A sheet with a footer keeps its one action out of the scroll, as the
   // screen's own footer does.
@@ -367,7 +482,7 @@ function magnifier() {
 // one of its rows is shown, and a query that matches nothing is its own state.
 function searchable({ search, noun, headline, every, groups }) {
   const input = h('input', { type: 'search', placeholder: search, 'aria-label': search, autocomplete: 'off' });
-  const clear = h('button', { class: 'iconbtn', type: 'button', 'aria-label': 'Clear the search', hidden: true, onclick: reset }, icon('x'));
+  const clear = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('search_clear'), hidden: true, onclick: reset }, icon('x'));
   const count = h('p', { class: 'count', role: 'status', 'aria-live': 'polite' });
   const asked = h('p', {});
   const empty = h('div', { class: 'no-match', hidden: true }, h('h3', {}, headline), asked,
@@ -394,8 +509,8 @@ function searchable({ search, noun, headline, every, groups }) {
     }
     empty.hidden = !(needle && !shown);
     clear.hidden = !text;
-    asked.textContent = `Nothing here is called “${text}”.`;
-    count.textContent = needle ? `${shown} of ${total} ${noun} · matching “${text}”` : `${total} ${noun}`;
+    asked.textContent = ui('search_nothing', { text });
+    count.textContent = needle ? uiCount(`${noun}_matching`, total, { shown, text }) : uiCount(noun, total);
   }
 
   function reset() {
@@ -420,11 +535,11 @@ function searchable({ search, noun, headline, every, groups }) {
 const IMAGE_SIDE = 1600;
 const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 async function readImage(file) {
-  if (!IMAGE_TYPES.has(file.type)) throw new Error(`${file.name || 'That file'} isn't a PNG, JPEG, WebP or GIF image.`);
+  if (!IMAGE_TYPES.has(file.type)) throw new Error(ui('image_bad_type', { name: file.name || ui('image_that_file') }));
   const dataUrl = (blob) => new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error('Couldn’t read the image.'));
+    reader.onerror = () => reject(new Error(ui('image_unreadable')));
     reader.readAsDataURL(blob);
   });
   let blob = file;
@@ -486,14 +601,14 @@ function route() {
   } else if (parts[0] === 'settings') view = settingsScreen();
   else if (parts[0] === 'stats') view = statsScreen();
   else view = inbox();
-  screen.setAttribute('lang', parts[0] === 'bots' || parts[0] === 'all-bots' ? botLang : 'en');
+  screen.setAttribute('lang', botLang);
   showBanner();
   if (!firstRoute) screen.querySelector('h1')?.focus();
   firstRoute = false;
 }
 
 function backLink() {
-  return h('a', { class: 'back', href: '#/', 'aria-label': 'Back to Inbox' }, icon('back'));
+  return h('a', { class: 'back', href: '#/', 'aria-label': ui('back_to_inbox') }, icon('back'));
 }
 
 function navbar(title) {
@@ -535,12 +650,7 @@ export function groupOf(sessionState) {
 
 const sinceOf = (session) => (validTime(session.since) ? session.since : 0);
 
-const STATE_WORDS = {
-  waiting: 'Waiting for you',
-  working: 'Working…',
-  idle: 'Open · ready for a message',
-  error: 'Stopped with an error',
-};
+const STATE_WORDS = { waiting: 'state_waiting', working: 'state_working', idle: 'state_idle', error: 'state_error' };
 
 // A state as one pill, always a word as well as a mark. A group with no word
 // of its own (a bot's resting assignment) draws no pill.
@@ -562,7 +672,7 @@ export function inbox() {
       h('a', { class: 'pri', href: '#/machines', 'aria-label': ui('new_session') }, h('span', {}, icon('plus', 'm'), ui('new_session')))),
     h('nav', { class: 'seg', 'aria-label': ui('sections') }, inboxLink, sectionLinks(botTexts)),
     filters,
-    h('main', { 'aria-label': 'Sessions by state' }, list),
+    h('main', { 'aria-label': ui('by_state') }, list),
   );
 
   const draw = () => {
@@ -571,7 +681,7 @@ export function inbox() {
       badge.hidden = true;
       filters.hidden = true;
       sub.textContent = '';
-      refill(list, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading sessions…'));
+      refill(list, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_sessions')));
       return;
     }
     if (state.filter && !state.machines.some((m) => m.id === state.filter)) state.filter = null;
@@ -595,8 +705,8 @@ export function inbox() {
     if (state.machines.length === 0) {
       refill(list, h('div', { class: 'empty' },
         h('span', { class: 'tile' }, icon('server')),
-        h('h2', {}, 'No machines yet'),
-        h('p', {}, 'Add machines in Gentle Shell on a computer, in Settings › Remote access, then make one of them the host.')));
+        h('h2', {}, ui('no_machines_title')),
+        h('p', {}, ui('no_machines_body'))));
       return;
     }
     const groupFor = (x) => (x.machine.status === 'unreachable' ? 'offline' : groupOf(x.session.state));
@@ -605,8 +715,8 @@ export function inbox() {
     if (active === 0) {
       sections.push(h('div', { class: 'empty' },
         h('span', { class: 'tile' }, icon('inbox')),
-        h('h2', {}, 'Nothing needs you'),
-        h('p', {}, 'Sessions that ask for you, work or finish on any machine show up here.')));
+        h('h2', {}, ui('nothing_title')),
+        h('p', {}, ui('nothing_body'))));
     }
     for (const group of GROUPS) {
       const items = all
@@ -661,7 +771,7 @@ export function sectionLinks(texts) {
 function card({ machine, session }, stale = false) {
   const off = machine.status === 'unreachable';
   const group = off ? 'offline' : groupOf(session.state);
-  const title = session.title?.trim() || basename(session.cwd) || 'Untitled session';
+  const title = session.title?.trim() || basename(session.cwd) || ui('untitled');
   // A working session on a host that went quiet no longer works as far as we know.
   const shown = stale && group === 'working' ? 'offline' : group;
   const line = actionLine(machine, session);
@@ -669,7 +779,7 @@ function card({ machine, session }, stale = false) {
     h('span', { class: 'ct' }, title),
     !session.since || off ? null
       : validTime(session.since) ? h('time', { class: 'tm time', datetime: new Date(session.since).toISOString() }, ago(session.since))
-        : h('span', { class: 'tm time' }, UNKNOWN_TIME),
+        : h('span', { class: 'tm time' }, unknownTime()),
     h('span', { class: 'ca' }, off ? [lastSeen(machine), lastSeen(machine) ? ' · ' : '', line] : line),
     h('span', { class: 'chips' },
       session.cwd ? h('span', { class: 'chip', title: session.cwd }, icon('folder'), basename(session.cwd)) : null,
@@ -678,26 +788,27 @@ function card({ machine, session }, stale = false) {
 }
 
 function stateMark(group, off) {
-  if (off || group === 'offline') return icon('off', 'off', 'Not reachable');
-  if (group === 'need') return h('span', { class: 'dot need', role: 'img', 'aria-label': 'Needs you' });
-  if (group === 'error') return icon('error', 'error', 'Error');
-  if (group === 'working') return icon('spin', 'spin', 'Working');
-  return h('span', { class: 'dot open', role: 'img', 'aria-label': 'Open' });
+  if (off || group === 'offline') return icon('off', 'off', ui('not_reachable'));
+  if (group === 'need') return h('span', { class: 'dot need', role: 'img', 'aria-label': ui('tag_need') });
+  if (group === 'error') return icon('error', 'error', ui('tag_error'));
+  if (group === 'working') return icon('spin', 'spin', ui('tag_working'));
+  return h('span', { class: 'dot open', role: 'img', 'aria-label': ui('tag_open') });
 }
 
 function actionLine(machine, session) {
   if (session.state === 'error' && session.error) return firstLine(session.error, 160);
   const latest = state.latest.get(key(machine.id, session.id));
   if (latest) return [plainLine(latest.lead), latest.lead && latest.code ? ' ' : '', latest.code ? h('code', {}, latest.code) : ''];
-  if (session.state === 'idle' && session.restored) return 'Restored after a restart';
-  return STATE_WORDS[session.state] || session.state || '';
+  if (session.state === 'idle' && session.restored) return ui('state_restored');
+  return STATE_WORDS[session.state] ? ui(STATE_WORDS[session.state]) : session.state || '';
 }
 
 // ---------------------------------------------------------------------------
 // 3 · Conversation
 
 const TOOL_TITLES = { bash: 'Bash', edit: 'Edit', write: 'Write', read: 'Read', grep: 'Grep', find: 'Find', ls: 'List', todo: 'Todo' };
-const TOOL_VERBS = { bash: 'Running', edit: 'Editing', write: 'Writing', read: 'Reading', grep: 'Searching', find: 'Finding', ls: 'Listing' };
+const TOOL_VERBS = { bash: 'verb_bash', edit: 'verb_edit', write: 'verb_write', read: 'verb_read', grep: 'verb_grep', find: 'verb_find', ls: 'verb_ls' };
+const TOOL_STATUS = { running: 'status_running', done: 'status_done', failed: 'status_failed' };
 const DIALOGS = new Set(['confirm', 'select', 'input', 'editor']);
 const AGENT_WAKE = '[System-generated Gentle Agents notification, not written by the user]';
 const PATH_TOOLS = new Set(['edit', 'write', 'read', 'ls']);
@@ -731,11 +842,11 @@ export function toolLine(item) {
   const a = item.args || {};
   if (item.name === 'gentle_ui') {
     const kind = item.details?.kind || a.kind;
-    const verb = { show: 'Shown', update: 'Updated', close: 'Closed' }[a.action];
+    const verb = { show: 'ui_shown', update: 'ui_updated', close: 'ui_closed' }[a.action];
     return {
-      name: kindName(kind),
+      name: kindName(kind, ui),
       subject: firstLine(item.details?.title || a.title || a.id || ''),
-      result: item.status === 'done' && verb ? { text: verb } : result,
+      result: item.status === 'done' && verb ? { text: ui(verb) } : result,
     };
   }
   const line = (v) => (typeof v === 'string' ? firstLine(v) : '');
@@ -802,7 +913,7 @@ export function testSummary(output) {
 }
 
 export function toolResult(tool) {
-  if (tool.status === 'running') return { text: 'Running…' };
+  if (tool.status === 'running') return { text: ui('tool_running') };
   const output = tool.output || '';
   const lines = output.split('\n').map((l) => l.trimEnd()).filter(Boolean);
   const failed = tool.status === 'failed';
@@ -811,23 +922,23 @@ export function toolResult(tool) {
     const code = tool.kind === 'shell'
       ? tool.exitCode
       : /(?:exited with code|exit code|exit status)\s*:?\s*(-?\d+)/i.exec(output)?.[1];
-    const testText = tests ? `${tests.passed.toLocaleString()} passed · ${tests.failed.toLocaleString()} failed` : '';
+    const testText = tests ? ui('tool_tests', { passed: tests.passed.toLocaleString(botLang), failed: tests.failed.toLocaleString(botLang) }) : '';
     if (failed || (code != null && Number(code) !== 0)) {
-      return { text: [code != null ? `Exit code ${code}` : 'Failed', testText].filter(Boolean).join(' · '), tone: 'bad' };
+      return { text: [code != null ? ui('exit_code', { code }) : ui('tool_failed'), testText].filter(Boolean).join(' · '), tone: 'bad' };
     }
     if (tests) return { text: testText, tone: tests.failed ? 'bad' : 'ok' };
-    return { text: lines.length ? clip(lines.at(-1), 160) : 'Done' };
+    return { text: lines.length ? clip(lines.at(-1), 160) : ui('tool_done') };
   }
-  if (failed) return { text: clip(lines[0] || 'Failed', 160), tone: 'bad' };
+  if (failed) return { text: clip(lines[0] || ui('tool_failed'), 160), tone: 'bad' };
   if (tool.name === 'edit' && typeof tool.details?.diff === 'string') {
     const [added, removed] = diffCounts(tool.details.diff);
-    return { text: `Added ${plural(added, 'line')}, removed ${removed.toLocaleString()}` };
+    return { text: uiCount('tool_added', added, { removed: removed.toLocaleString(botLang) }) };
   }
   if (tool.name === 'write' && typeof tool.args?.content === 'string') {
-    return { text: `Wrote ${plural(tool.args.content.split('\n').length, 'line')}` };
+    return { text: uiCount('tool_wrote', tool.args.content.split('\n').length) };
   }
-  if (tool.name === 'read') return { text: `Read ${plural(output.split('\n').length, 'line')}` };
-  return { text: clip(lines[0] || 'Done', 160) };
+  if (tool.name === 'read') return { text: uiCount('tool_read', output.split('\n').length) };
+  return { text: clip(lines[0] || ui('tool_done'), 160) };
 }
 
 // Pi's edit diff: `+12 text`, `-3 text`, ` 4 context`, and `   ...` gaps.
@@ -855,12 +966,12 @@ export function unifiedRows(text) {
 // A changed file's diff as the sheet shows it: the diff, and a note when the
 // computer cut it short. Never an empty node: `replaceChildren` would print it.
 export function diffNodes(data) {
-  return [unifiedDiff(data?.diff || ''), data?.truncated ? h('p', { class: 'line' }, 'The diff was cut short; see the rest on the computer.') : null].filter(Boolean);
+  return [unifiedDiff(data?.diff || ''), data?.truncated ? h('p', { class: 'line' }, ui('diff_cut_short')) : null].filter(Boolean);
 }
 
 function unifiedDiff(text) {
   const rows = unifiedRows(text);
-  if (!rows.length) return h('p', { class: 'line' }, 'No difference.');
+  if (!rows.length) return h('p', { class: 'line' }, ui('diff_none'));
   return diffBlock(rows.slice(0, 3000));
 }
 
@@ -879,8 +990,8 @@ export function profileList(answer) {
     const o = p.orchestrator;
     const main = o && typeof o === 'object'
       ? [o.model, o.thinking].filter((x) => typeof x === 'string' && x).join(' · ')
-      : 'keeps the session’s model';
-    return [main, agents ? plural(agents, 'agent') : ''].filter(Boolean).join(' · ');
+      : ui('profile_keeps_model');
+    return [main, agents ? uiCount('agents', agents) : ''].filter(Boolean).join(' · ');
   };
   return { names, active, summary };
 }
@@ -891,13 +1002,11 @@ export function profileList(answer) {
 export function profilesOf(machine) {
   const there = machine && !machine.host ? machine.name : null;
   return {
-    title: there ? `Profiles on ${there}` : 'Profiles',
-    loading: there ? `Loading ${there}’s profiles…` : 'Loading profiles…',
-    using: (name) => (there ? `Using “${name}” in this session on ${there}.` : `Using “${name}” in this session.`),
-    failed: (message) => (there ? `${there} can’t show its profiles here: ${message}` : message),
-    empty: there
-      ? `No profiles on ${there} yet. Make them in Gentle Shell there.`
-      : 'No profiles yet. Make them in Gentle Shell on a computer.',
+    title: there ? ui('profiles_on', { machine: there }) : ui('profiles'),
+    loading: there ? ui('profiles_loading_on', { machine: there }) : ui('profiles_loading'),
+    using: (name) => (there ? ui('profiles_using_on', { name, machine: there }) : ui('profiles_using', { name })),
+    failed: (message) => (there ? ui('profiles_failed_on', { machine: there, message }) : message),
+    empty: there ? ui('profiles_empty_on', { machine: there }) : ui('profiles_empty'),
   };
 }
 
@@ -913,9 +1022,9 @@ function outputBlock(output) {
   let note = null;
   if (total > OUTPUT_LINES) {
     lines = lines.slice(-OUTPUT_LINES);
-    note = h('p', { class: 'line' }, `Showing the last ${OUTPUT_LINES} of ${total.toLocaleString()} lines`);
+    note = h('p', { class: 'line' }, ui('output_last', { shown: OUTPUT_LINES, total: total.toLocaleString(botLang) }));
   }
-  return [note, h('pre', { 'aria-label': 'Output' }, lines.join('\n'))];
+  return [note, h('pre', { 'aria-label': ui('output') }, lines.join('\n'))];
 }
 
 // The full arguments and output of an expanded tool call.
@@ -923,8 +1032,8 @@ function toolDetail(item) {
   const diff = item.name === 'edit' && typeof item.details?.diff === 'string' ? diffRows(item.details.diff) : null;
   const input = argsText(item);
   return [
-    input ? h('pre', { class: 'in', 'aria-label': 'Arguments' }, input) : null,
-    diff ? diffList(diff, 'Diff') : outputBlock(item.output),
+    input ? h('pre', { class: 'in', 'aria-label': ui('arguments') }, input) : null,
+    diff ? diffList(diff, ui('diff')) : outputBlock(item.output),
   ].flat().filter(Boolean);
 }
 
@@ -946,7 +1055,7 @@ function toolRow(item, expanded, reveal) {
   h('span', { class: 'name' }, name),
   subject ? h('span', { class: 'arg' }, subject) : null,
   h('span', { class: `res ${result.tone || ''}`.trim() }, result.text),
-  h('span', { class: 'sr' }, `, ${item.status}`),
+  h('span', { class: 'sr' }, `, ${TOOL_STATUS[item.status] ? ui(TOOL_STATUS[item.status]) : item.status}`),
   icon('chev', 'tw'));
   function show(open) {
     if (open) expanded.add(key);
@@ -963,11 +1072,11 @@ function toolRow(item, expanded, reveal) {
 // Thumbnails of a message's or a tool's images; a tap shows one full size.
 function imageStrip(images) {
   if (!images?.length) return null;
-  return h('ul', { class: 'shots', 'aria-label': 'Images' }, images.map((img, i) => {
+  return h('ul', { class: 'shots', 'aria-label': ui('images') }, images.map((img, i) => {
     const src = `data:${img.mimeType};base64,${img.data}`;
-    const name = `Image ${i + 1}`;
+    const name = ui('image_n', { n: i + 1 });
     return h('li', {}, h('button', {
-      class: 'shot', type: 'button', 'aria-label': `Open image ${i + 1}`,
+      class: 'shot', type: 'button', 'aria-label': ui('image_open', { n: i + 1 }),
       onclick: () => openSheet(name, h('img', { class: 'shot-full', src, alt: name }), { full: true }),
     }, h('img', { src, alt: name })));
   }));
@@ -982,30 +1091,30 @@ export function customLook(kind, details) {
     case 'gentle-agents.result': {
       const a = d.gentleAgents || {};
       const status = typeof a.status === 'string' ? a.status : '';
-      return { title: a.agent || 'Agent answer', badge: status.replace(/_/g, ' '), tone: !status || status === 'completed' ? 'ok' : 'bad', body: 'markdown' };
+      return { title: a.agent || ui('custom_agent_answer'), badge: status.replace(/_/g, ' '), tone: !status || status === 'completed' ? 'ok' : 'bad', body: 'markdown' };
     }
     case 'gentle-agents.message':
     case 'gentle-agents.orchestrator-message': {
       const agent = d.gentleAgents?.agent;
-      return { title: agent ? `Message from ${agent}` : 'Message', badge: '', tone: 'info', body: 'head' };
+      return { title: agent ? ui('custom_message_from', { agent }) : ui('custom_message'), badge: '', tone: 'info', body: 'head' };
     }
     case 'gentle-jobs.notice': {
       const j = d.gentleJobs || {};
-      const title = j.label || j.command || (j.kind === 'monitor' ? 'Monitor' : 'Background job');
+      const title = j.label || j.command || ui(j.kind === 'monitor' ? 'custom_monitor' : 'custom_job');
       let tone = '';
       let badge = '';
       if (j.event !== 'events') {
-        if (j.status === 'exited' && j.exitCode === 0) [tone, badge] = ['ok', 'Exit code 0'];
-        else if (typeof j.exitCode === 'number') [tone, badge] = ['bad', `Exit code ${j.exitCode}`];
+        if (j.status === 'exited' && j.exitCode === 0) [tone, badge] = ['ok', ui('exit_code', { code: 0 })];
+        else if (typeof j.exitCode === 'number') [tone, badge] = ['bad', ui('exit_code', { code: j.exitCode })];
         else if (typeof j.status === 'string') [tone, badge] = ['bad', j.status.replace(/_/g, ' ')];
       }
       return { title, badge, tone, body: 'tail' };
     }
-    case 'gentle-ui.event': return { title: 'Your edit', badge: '', tone: 'info', body: 'head' };
-    case 'gentle-pi.review-preflight': return { title: 'Review preflight', badge: '', tone: 'info', body: 'head' };
-    case 'gentle-pi.exploration-budget': return { title: 'Exploration budget', badge: '', tone: 'info', body: 'head' };
-    case 'gentle-pi.verifier-settle-reminder': return { title: 'Verification reminder', badge: '', tone: 'warn', body: 'head' };
-    default: return { title: kind || 'Note', badge: '', tone: '', body: 'head' };
+    case 'gentle-ui.event': return { title: ui('custom_your_edit'), badge: '', tone: 'info', body: 'head' };
+    case 'gentle-pi.review-preflight': return { title: ui('custom_review_preflight'), badge: '', tone: 'info', body: 'head' };
+    case 'gentle-pi.exploration-budget': return { title: ui('custom_exploration_budget'), badge: '', tone: 'info', body: 'head' };
+    case 'gentle-pi.verifier-settle-reminder': return { title: ui('custom_verification_reminder'), badge: '', tone: 'warn', body: 'head' };
+    default: return { title: kind || ui('custom_note'), badge: '', tone: '', body: 'head' };
   }
 }
 
@@ -1038,7 +1147,7 @@ function customRow(item, expanded, reveal) {
     const lines = String(item.text).replace(/\n+$/, '').split('\n');
     const shown = look.body === 'tail' ? lines.slice(-OUTPUT_LINES) : lines.slice(0, OUTPUT_LINES);
     detail.replaceChildren(
-      lines.length > OUTPUT_LINES ? h('p', { class: 'line' }, `${look.body === 'tail' ? 'The last' : 'The first'} ${OUTPUT_LINES} of ${lines.length.toLocaleString()} lines`) : null,
+      lines.length > OUTPUT_LINES ? h('p', { class: 'line' }, ui(look.body === 'tail' ? 'custom_last_lines' : 'custom_first_lines', { shown: OUTPUT_LINES, total: lines.length.toLocaleString(botLang) })) : null,
       h('pre', {}, shown.join('\n')));
   }
   const row = h('div', { class: 'tool custom' }, button, detail);
@@ -1092,7 +1201,7 @@ export function renderItem(item, expanded = new Set(), ctx = {}) {
     case 'notice':
       return h('p', { class: `line ${item.tone || ''}` }, item.text);
     case 'worked':
-      return h('p', { class: 'worked' }, `Worked for ${elapsed(item.ms)}`);
+      return h('p', { class: 'worked' }, ui('worked_for', { time: elapsed(item.ms) }));
     case 'trail':
       // What was decided, left where it was asked: "Approved · 11:06 npm publish".
       return h('div', { class: `trail${item.verb === 'denied' ? ' bad' : ''}`, role: 'status' },
@@ -1183,7 +1292,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   function toolLatest(name, args) {
     const verb = TOOL_VERBS[name];
     const subject = toolSubject(name, args);
-    return verb ? { lead: verb, code: subject } : { lead: toolTitle(name), code: subject };
+    return verb ? { lead: ui(verb), code: subject } : { lead: toolTitle(name), code: subject };
   }
 
   // Its place in the history names it, the same in every snapshot.
@@ -1197,8 +1306,8 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
   }
 
   function assistantError(message) {
-    if (message.stopReason === 'error') return message.errorMessage || 'The provider returned an error';
-    if (message.stopReason === 'aborted') return 'Aborted';
+    if (message.stopReason === 'error') return message.errorMessage || ui('provider_error');
+    if (message.stopReason === 'aborted') return ui('aborted');
     return null;
   }
 
@@ -1285,7 +1394,7 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
       }
     }
     const open = [...c.questions.values()].at(-1);
-    if (open) remember({ lead: open.req.title || open.req.message || 'Asks a question' });
+    if (open) remember({ lead: open.req.title || open.req.message || ui('asks_question') });
   }
 
   // A question the reader answered leaves its decision in the transcript:
@@ -1395,14 +1504,14 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
           tool.details = r.result?.details || null;
           touch(tool);
           noteTool(tool);
-          if (r.isError) remember({ lead: `${toolTitle(tool.name)} failed`, code: toolSubject(tool.name, tool.args) });
+          if (r.isError) remember({ lead: ui('tool_failed_named', { tool: toolTitle(tool.name) }), code: toolSubject(tool.name, tool.args) });
         }
         break;
       }
       case 'extension_ui_request':
         if (DIALOGS.has(r.method)) {
           addQuestion(r);
-          remember({ lead: r.title || r.message || 'Asks a question' });
+          remember({ lead: r.title || r.message || ui('asks_question') });
         } else if (r.method === 'notify' && r.message) {
           push({ kind: 'notice', text: r.message, tone: r.notifyType === 'error' ? 'bad' : r.notifyType === 'warning' ? 'warn' : '' });
         }
@@ -1411,16 +1520,16 @@ export function transcriptModel({ session = () => null, onLatest = () => {} } = 
         c.queue = [...(r.steering || []), ...(r.followUp || [])].map(String);
         break;
       case 'auto_retry_start':
-        push({ kind: 'notice', tone: 'warn', text: `Retrying (${r.attempt || 0}/${r.maxAttempts || 0}): ${r.errorMessage || 'provider error'}` });
+        push({ kind: 'notice', tone: 'warn', text: ui('retrying', { attempt: r.attempt || 0, max: r.maxAttempts || 0, message: r.errorMessage || ui('provider_error_short') }) });
         break;
       case 'auto_retry_end':
-        if (r.success === false) push({ kind: 'notice', tone: 'bad', text: r.finalError || 'Retries exhausted' });
+        if (r.success === false) push({ kind: 'notice', tone: 'bad', text: r.finalError || ui('retries_exhausted') });
         break;
       case 'compaction_start':
-        push({ kind: 'notice', text: 'Compacting context…' });
+        push({ kind: 'notice', text: ui('compacting_context') });
         break;
       case 'extension_error':
-        push({ kind: 'notice', tone: 'bad', text: `Extension error (${r.event || '?'}): ${r.error || ''}` });
+        push({ kind: 'notice', tone: 'bad', text: ui('extension_error', { event: r.event || '?', message: r.error || '' }) });
         break;
       default:
         break;
@@ -1465,9 +1574,9 @@ export function conversation(machineId, sessionId) {
 
   const title = h('h1', { tabindex: '-1' });
   const machineChip = h('span', { class: 'chip mac' });
-  const tx = h('div', { class: 'tx', role: 'log', 'aria-label': 'Transcript' });
+  const tx = h('div', { class: 'tx', role: 'log', 'aria-label': ui('transcript') });
   const ended = h('section', { class: 'ended', role: 'status', hidden: true });
-  const asks = h('section', { class: 'asks', 'aria-label': 'Questions from the agent' });
+  const asks = h('section', { class: 'asks', 'aria-label': ui('questions') });
   // The working strip: only its words are a live region; the clock ticks outside it.
   const stripIcon = h('span', { 'aria-hidden': 'true' });
   const stripLabel = h('span', { role: 'status' });
@@ -1475,8 +1584,8 @@ export function conversation(machineId, sessionId) {
   const stripNow = h('span', { class: 'now' });
   const strip = h('div', { class: 'strip', hidden: true }, stripIcon, stripLabel, elapsedText, stripNow);
   const stopError = h('p', { class: 'err', role: 'alert' });
-  const queued = h('ul', { class: 'queued', 'aria-label': 'Queued messages' });
-  const input = h('textarea', { id: 'composer', rows: '1', placeholder: 'Message the agent…', autocomplete: 'off', oninput: () => {
+  const queued = h('ul', { class: 'queued', 'aria-label': ui('queued') });
+  const input = h('textarea', { id: 'composer', rows: '1', placeholder: ui('composer_placeholder'), autocomplete: 'off', oninput: () => {
     grow();
     drawAct();
   }, onpaste: paste, onkeydown: (e) => {
@@ -1489,13 +1598,13 @@ export function conversation(machineId, sessionId) {
     addImages([...e.target.files]);
     e.target.value = '';
   } });
-  const attachButton = h('button', { class: 'attach', type: 'button', 'aria-label': 'Attach images', onclick: () => picker.click() }, icon('clip'));
-  const thumbs = h('ul', { class: 'thumbs', 'aria-label': 'Images to send' });
+  const attachButton = h('button', { class: 'attach', type: 'button', 'aria-label': ui('attach'), onclick: () => picker.click() }, icon('clip'));
+  const thumbs = h('ul', { class: 'thumbs', 'aria-label': ui('images_to_send') });
   const chips = h('div', { class: 'cbar', role: 'toolbar', 'aria-label': ui('bar_label'), onscroll: edge });
   const more = h('span', { class: 'more', 'aria-hidden': 'true' });
   const todoBar = h('button', { class: 'todo-pill', type: 'button', hidden: true, onclick: showTodo });
   // One action: Send, or Stop while the agent works and nothing is typed.
-  const act = h('button', { class: 'act', type: 'submit', 'aria-label': 'Send', onclick: (e) => {
+  const act = h('button', { class: 'act', type: 'submit', 'aria-label': ui('send'), onclick: (e) => {
     if (act.dataset.mode === 'stop') {
       e.preventDefault();
       stop();
@@ -1505,7 +1614,7 @@ export function conversation(machineId, sessionId) {
   const form = h('form', { class: 'composer', onsubmit: (e) => {
     e.preventDefault();
     send();
-  } }, thumbs, h('div', { class: 'box' }, h('label', { class: 'sr', for: 'composer' }, 'Message to the agent'), input,
+  } }, thumbs, h('div', { class: 'box' }, h('label', { class: 'sr', for: 'composer' }, ui('composer_label')), input,
     h('div', { class: 'ft' }, attachButton, chips, more, act)), sendError, picker);
 
   const detailsButton = h('button', { class: 'iconbtn', type: 'button', 'aria-label': ui('details_label'), onclick: showDetails }, icon('more'));
@@ -1514,7 +1623,7 @@ export function conversation(machineId, sessionId) {
     strip,
     h('main', {}, tx, ended, asks, todoBar, h('div', { class: 'stopwrap' }, stopError), queued, form),
   );
-  tx.append(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading the conversation…'));
+  tx.append(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_conversation')));
   const follow = () => {
     if (c.stick) tx.scrollTop = tx.scrollHeight;
   };
@@ -1602,7 +1711,7 @@ export function conversation(machineId, sessionId) {
       c.stick = true;
       tx.replaceChildren();
       for (const item of c.items) tx.append((item.el = renderItem(item, expanded, rctx)));
-      if (c.loaded && !c.items.length && !c.ended) tx.append(h('p', { class: 'line first' }, 'No messages yet. Write the first one below.'));
+      if (c.loaded && !c.items.length && !c.ended) tx.append(h('p', { class: 'line first' }, ui('no_messages')));
       c.reset = false;
     } else {
       tx.querySelector(':scope > .line.first')?.remove();
@@ -1623,7 +1732,7 @@ export function conversation(machineId, sessionId) {
 
   function drawHeader() {
     const { machine, session } = meta();
-    const name = session?.title?.trim() || basename(session?.cwd) || 'Session';
+    const name = session?.title?.trim() || basename(session?.cwd) || ui('session');
     title.textContent = name;
     title.title = name;
     document.title = `${name} · Gentle Shell`;
@@ -1639,10 +1748,10 @@ export function conversation(machineId, sessionId) {
     error.textContent = '';
     try {
       const data = await request('api/open', { machine: machine.id, cwd: session.cwd });
-      if (!data?.session) throw new Error(`${machine.name} didn't say which session it started.`);
+      if (!data?.session) throw new Error(ui('start_no_session', { machine: machine.name }));
       location.hash = sessionHref(machine.id, data.session);
     } catch (err) {
-      error.textContent = `Couldn't start a session: ${err.message}`;
+      error.textContent = ui('start_failed', { message: err.message });
       button.disabled = false;
     }
   }
@@ -1653,7 +1762,8 @@ export function conversation(machineId, sessionId) {
     const { machine, session } = meta();
     const off = machine?.status === 'unreachable';
     const failed = session?.state === 'error';
-    const reason = typeof c.ended === 'string' ? c.ended.charAt(0).toUpperCase() + c.ended.slice(1) : '';
+    const said = typeof c.ended === 'string' ? serverError(c.ended) : '';
+    const reason = said.charAt(0).toLocaleUpperCase(botLang) + said.slice(1);
     const signature = JSON.stringify([c.ended, c.gone, off, failed, machine?.name, machine?.status, session?.cwd, machine?.lastSeen]);
     ended.hidden = !(c.ended || off) || c.gone;
     if (signature === c.endedSignature) return;
@@ -1707,7 +1817,7 @@ export function conversation(machineId, sessionId) {
       c.asked = asked;
       refill(asks, [...c.questions.values()].map(askCard));
     }
-    refill(queued, c.queue.map((text) => h('li', {}, `Queued · ${firstLine(text, 120)}`)));
+    refill(queued, c.queue.map((text) => h('li', {}, ui('queued_item', { text: firstLine(text, 120) }))));
     drawTodo();
     drawBar();
 
@@ -1715,7 +1825,7 @@ export function conversation(machineId, sessionId) {
     form.hidden = over;
     if (over) todoBar.hidden = true;
     attachButton.disabled = over || off;
-    input.placeholder = waits ? ui('composer_waits') : working ? 'Steer the agent…' : 'Message the agent…';
+    input.placeholder = waits ? ui('composer_waits') : ui(working ? 'composer_steer' : 'composer_placeholder');
     drawAct();
     follow();
   }
@@ -1734,7 +1844,7 @@ export function conversation(machineId, sessionId) {
     }
     act.disabled = mode === 'send' && (blocked || c.sending);
     act.classList.toggle('idle', mode === 'send' && empty);
-    act.setAttribute('aria-label', mode === 'stop' ? 'Stop the agent' : working ? 'Send to the running agent' : 'Send');
+    act.setAttribute('aria-label', ui(mode === 'stop' ? 'stop_agent' : working ? 'send_running' : 'send'));
   }
 
   function tick() {
@@ -1752,8 +1862,8 @@ export function conversation(machineId, sessionId) {
       body = [
         r.message ? h('div', { class: 'cmd' }, r.message) : null,
         h('div', { class: 'acts' },
-          h('button', { class: 'btn sec', type: 'button', disabled, 'data-key': `${id}-deny`, onclick: () => answer({ confirmed: false }) }, 'Deny'),
-          h('button', { class: 'btn primary', type: 'button', disabled, 'data-key': `${id}-ok`, onclick: () => answer({ confirmed: true }) }, 'Approve')),
+          h('button', { class: 'btn sec', type: 'button', disabled, 'data-key': `${id}-deny`, onclick: () => answer({ confirmed: false }) }, ui('deny')),
+          h('button', { class: 'btn primary', type: 'button', disabled, 'data-key': `${id}-ok`, onclick: () => answer({ confirmed: true }) }, ui('approve'))),
       ];
     } else if (r.method === 'select') {
       body = [
@@ -1762,7 +1872,7 @@ export function conversation(machineId, sessionId) {
           const label = typeof option === 'string' ? option : option?.label ?? String(option);
           return h('button', { class: 'btn sec', type: 'button', disabled, 'data-key': `${id}-${i}`, onclick: () => answer({ value: label }) }, label, icon('chev', 'go'));
         })),
-        h('button', { class: 'ghost dismiss', type: 'button', disabled, 'data-key': `${id}-x`, onclick: () => answer({ cancelled: true }) }, 'Dismiss'),
+        h('button', { class: 'ghost dismiss', type: 'button', disabled, 'data-key': `${id}-x`, onclick: () => answer({ cancelled: true }) }, ui('dismiss')),
       ];
     } else {
       const field = r.method === 'editor'
@@ -1775,17 +1885,17 @@ export function conversation(machineId, sessionId) {
         e.preventDefault();
         answer({ value: field.value });
       } },
-      h('label', { class: 'sr', for: `${id}-v` }, r.title || 'Answer'),
+      h('label', { class: 'sr', for: `${id}-v` }, r.title || ui('answer')),
       field,
       h('div', { class: 'acts' },
-        h('button', { class: 'btn sec', type: 'button', disabled, 'data-key': `${id}-x`, onclick: () => answer({ cancelled: true }) }, 'Cancel'),
-        h('button', { class: 'btn primary', type: 'submit', disabled, 'data-key': `${id}-ok` }, 'Send')));
+        h('button', { class: 'btn sec', type: 'button', disabled, 'data-key': `${id}-x`, onclick: () => answer({ cancelled: true }) }, ui('cancel')),
+        h('button', { class: 'btn primary', type: 'submit', disabled, 'data-key': `${id}-ok` }, ui('send'))));
     }
     return h('article', { class: 'ask', 'aria-labelledby': `${id}-q` },
       h('p', { class: 'qh' }, icon('error', 'm'), [ui('question'), basename(session?.cwd), machine?.name].filter(Boolean).join(' · ')),
-      h('h2', { class: 'q', id: `${id}-q` }, r.title || (r.method === 'confirm' ? 'Allow this?' : 'The agent asks')),
+      h('h2', { class: 'q', id: `${id}-q` }, r.title || ui(r.method === 'confirm' ? 'ask_allow' : 'ask_agent')),
       body,
-      h('p', { class: 'outcome', role: 'status' }, q.busy ? 'Sending…' : q.done ? 'Answered. Waiting for the agent…' : ''),
+      h('p', { class: 'outcome', role: 'status' }, q.busy ? ui('ask_sending') : q.done ? ui('ask_answered') : ''),
       h('p', { class: 'err', role: 'alert' }, q.error));
   }
 
@@ -1801,7 +1911,7 @@ export function conversation(machineId, sessionId) {
       answered(q, payload);
       schedule();
     } catch (error) {
-      q.error = `${error.message} Your answer wasn't recorded; you can try again.`;
+      q.error = ui('ask_failed', { message: error.message });
     }
     q.busy = false;
     drawChrome();
@@ -1836,7 +1946,7 @@ export function conversation(machineId, sessionId) {
     try {
       await request('api/command', { machine: machineId, session: sessionId, command: { type: 'abort' } });
     } catch (error) {
-      stopError.textContent = `Couldn't stop it: ${error.message}`;
+      stopError.textContent = ui('stop_failed', { message: error.message });
     }
     drawAct();
   }
@@ -1908,8 +2018,8 @@ export function conversation(machineId, sessionId) {
 
   function drawThumbs() {
     refill(thumbs, images.map((img, i) => h('li', {},
-      h('img', { src: img.url, alt: `Image ${i + 1}` }),
-      h('button', { class: 'x', type: 'button', 'aria-label': `Remove image ${i + 1}`, onclick: () => {
+      h('img', { src: img.url, alt: ui('image_n', { n: i + 1 }) }),
+      h('button', { class: 'x', type: 'button', 'aria-label': ui('image_remove', { n: i + 1 }), onclick: () => {
         images.splice(i, 1);
         drawThumbs();
       } }, icon('x')))));
@@ -1925,16 +2035,16 @@ export function conversation(machineId, sessionId) {
     }
     const { done, total, current } = todoProgress(c.todo);
     todoBar.hidden = false;
-    todoBar.replaceChildren(icon('list'), h('span', { class: 'n' }, `${done}/${total}`), h('span', { class: 't' }, current ? current.title : 'All done'), icon('chev', 'go'));
-    todoBar.setAttribute('aria-label', `Plan: ${done} of ${total} done${current ? `, now: ${current.title}` : ''}. Show the plan`);
+    todoBar.replaceChildren(icon('list'), h('span', { class: 'n' }, `${done}/${total}`), h('span', { class: 't' }, current ? current.title : ui('plan_all_done')), icon('chev', 'go'));
+    todoBar.setAttribute('aria-label', current ? ui('plan_label_now', { done, total, now: current.title }) : ui('plan_label', { done, total }));
   }
 
   function showTodo() {
     const mark = { done: '✓', in_progress: '◐', blocked: '!', dropped: '–', pending: '' };
-    openSheet('Plan', h('ol', { class: 'plan' }, (c.todo || []).map((x) => h('li', { class: x.status },
+    openSheet(ui('plan'), h('ol', { class: 'plan' }, (c.todo || []).map((x) => h('li', { class: x.status },
       h('span', { class: 'ck' }, mark[x.status] || ''),
       h('span', { class: 'pt' }, x.title, x.note ? h('span', { class: 'pn' }, x.note) : null),
-      h('span', { class: 'ps' }, x.status.replace('_', ' '))))));
+      h('span', { class: 'ps' }, ui(`plan_${x.status}`))))));
   }
 
   // -- the composer bar
@@ -1948,19 +2058,19 @@ export function conversation(machineId, sessionId) {
     const model = bar.model || c.state?.model;
     const thinking = bar.thinking ?? c.state?.thinkingLevel;
     const items = [];
-    if (model) items.push(chip('brain', model.name || model.id, `Model: ${model.name || model.id}. Change it`, showModels));
-    if (thinking) items.push(chip('gauge', thinking, `Effort: ${thinking}. Change it`, showLevels));
-    items.push(chip('gauge', percentText(bar.percent), `Context used: ${percentText(bar.percent)}. Session stats`, showStats, bar.percent >= 80 ? 'warn' : ''));
+    if (model) items.push(chip('brain', model.name || model.id, ui('bar_model', { model: model.name || model.id }), showModels));
+    if (thinking) items.push(chip('gauge', thinking, ui('bar_effort', { level: thinking }), showLevels));
+    items.push(chip('gauge', percentText(bar.percent), ui('bar_context', { percent: percentText(bar.percent) }), showStats, bar.percent >= 80 ? 'warn' : ''));
     {
-      items.push(chip('profile', bar.profile || 'Profile', 'Profiles', showProfiles));
+      items.push(chip('profile', bar.profile || ui('bar_profile'), ui('profiles'), showProfiles));
       const running = (bar.agents || []).filter(isLiveAgent).length;
-      items.push(chip('agents', bar.agents ? `${running || bar.agents.length}` : '…', `Subagents: ${bar.agents ? bar.agents.length : 'loading'}`, showAgents, running ? 'live' : ''));
+      items.push(chip('agents', bar.agents ? `${running || bar.agents.length}` : '…', bar.agents ? ui('bar_subagents', { n: bar.agents.length }) : ui('bar_subagents_loading'), showAgents, running ? 'live' : ''));
       const jobsRunning = (bar.jobs || []).filter(isLiveJob).length;
-      items.push(chip('jobs', bar.jobs ? `${jobsRunning || bar.jobs.length}` : '…', `Background processes: ${bar.jobs ? bar.jobs.length : 'loading'}`, showJobs, jobsRunning ? 'live' : ''));
+      items.push(chip('jobs', bar.jobs ? `${jobsRunning || bar.jobs.length}` : '…', bar.jobs ? ui('bar_jobs', { n: bar.jobs.length }) : ui('bar_jobs_loading'), showJobs, jobsRunning ? 'live' : ''));
       const files = bar.changes?.files || [];
       const added = files.reduce((a, f) => a + (Number(f.added) || 0), 0);
       const deleted = files.reduce((a, f) => a + (Number(f.deleted) || 0), 0);
-      items.push(chip('diff', bar.changes ? (files.length ? `${files.length} · +${added} −${deleted}` : '0') : '…', `Changes: ${files.length} files`, showChanges));
+      items.push(chip('diff', bar.changes ? (files.length ? `${files.length} · +${added} −${deleted}` : '0') : '…', uiCount('bar_changes', files.length), showChanges));
     }
     const focused = document.activeElement?.closest?.('.cbar') ? [...chips.children].indexOf(document.activeElement) : -1;
     chips.replaceChildren(...items);
@@ -2012,7 +2122,7 @@ export function conversation(machineId, sessionId) {
   }
 
   async function showModels() {
-    const sheet = openSheet('Model', h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading models…'));
+    const sheet = openSheet(ui('model'), h('p', { class: 'loading' }, icon('spin', 'spin'), ui('loading_models')));
     try {
       const models = (await command({ type: 'get_available_models' }))?.data?.models || [];
       const current = bar.model || c.state?.model;
@@ -2035,12 +2145,12 @@ export function conversation(machineId, sessionId) {
                 refill(sheet.body, h('p', { class: 'err' }, error.message));
               }
             },
-          }, h('span', { class: 'ol' }, h('b', {}, m.name || m.id), h('span', { class: 'd' }, [m.contextWindow ? `${Math.round(m.contextWindow / 1000)}k context` : '', m.reasoning ? 'reasoning' : '', Array.isArray(m.input) && m.input.includes('image') ? 'images' : ''].filter(Boolean).join(' · '))),
+          }, h('span', { class: 'ol' }, h('b', {}, m.name || m.id), h('span', { class: 'd' }, [m.contextWindow ? ui('model_context', { k: Math.round(m.contextWindow / 1000) }) : '', m.reasoning ? ui('model_reasoning') : '', Array.isArray(m.input) && m.input.includes('image') ? ui('model_images') : ''].filter(Boolean).join(' · '))),
           on ? icon('check', 'go') : null)),
         };
       };
       refill(sheet.body, models.length ? searchable({
-        search: 'Search models', noun: 'models', headline: 'No model matches', every: 'Show every model',
+        search: ui('models_search'), noun: 'models', headline: ui('models_none'), every: ui('models_every'),
         groups: providers.map((provider) => ({
           label: PROVIDER_NAMES[provider] || models.find((m) => m.provider === provider)?.providerName || provider,
           rows: models.filter((m) => m.provider === provider).map(row),
@@ -2061,7 +2171,7 @@ export function conversation(machineId, sessionId) {
       bar.levels = levels;
     }
     const current = bar.thinking ?? c.state?.thinkingLevel;
-    const sheet = openSheet('Effort', h('div', { class: 'levels', role: 'group', 'aria-label': 'Effort' }, levels.map((level) => h('button', {
+    const sheet = openSheet(ui('effort'), h('div', { class: 'levels', role: 'group', 'aria-label': ui('effort') }, levels.map((level) => h('button', {
       type: 'button', 'aria-pressed': String(level === current),
       onclick: async () => {
         try {
@@ -2082,19 +2192,19 @@ export function conversation(machineId, sessionId) {
     const tokens = st.tokens || {};
     const usage = st.contextUsage || {};
     const row = (k, v) => (v === '' || v == null ? null : h('div', { class: 'kv' }, h('span', {}, k), h('b', {}, v)));
-    const sheet = openSheet('Session', [
-      h('div', { class: 'meter', role: 'meter', 'aria-valuenow': String(Math.round(usage.percent || 0)), 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-label': 'Context used' },
+    const sheet = openSheet(ui('session'), [
+      h('div', { class: 'meter', role: 'meter', 'aria-valuenow': String(Math.round(usage.percent || 0)), 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-label': ui('context_used') },
         h('span', { style: `width:${Math.min(100, usage.percent || 0)}%` })),
       h('div', { class: 'kvs' },
-        row('Context', usage.tokens != null ? `${count(usage.tokens)} of ${count(usage.contextWindow)} tokens · ${percentText(usage.percent)}` : percentText(usage.percent)),
-        row('Input', count(tokens.input)), row('Output', count(tokens.output)),
-        row('Cache read', count(tokens.cacheRead)), row('Cache write', count(tokens.cacheWrite)),
-        row('Cost', money(st.cost)),
-        row('Messages', st.totalMessages != null ? count(st.totalMessages) : ''),
-        row('Tool calls', st.toolCalls != null ? count(st.toolCalls) : '')),
+        row(ui('stat_context'), usage.tokens != null ? ui('stat_tokens_of', { used: count(usage.tokens), window: count(usage.contextWindow), percent: percentText(usage.percent) }) : percentText(usage.percent)),
+        row(ui('stat_input'), count(tokens.input)), row(ui('stat_output'), count(tokens.output)),
+        row(ui('stat_cache_read'), count(tokens.cacheRead)), row(ui('stat_cache_write'), count(tokens.cacheWrite)),
+        row(ui('stat_cost'), money(st.cost)),
+        row(ui('stat_messages'), st.totalMessages != null ? count(st.totalMessages) : ''),
+        row(ui('stat_tool_calls'), st.toolCalls != null ? count(st.toolCalls) : '')),
       h('button', { class: 'btn sec', type: 'button', onclick: async (e) => {
         e.currentTarget.disabled = true;
-        e.currentTarget.textContent = 'Compacting…';
+        e.currentTarget.textContent = ui('compacting');
         try {
           await command({ type: 'compact' });
           sheet.close();
@@ -2102,7 +2212,7 @@ export function conversation(machineId, sessionId) {
         } catch (error) {
           sheet.body.append(h('p', { class: 'err' }, error.message));
         }
-      } }, 'Compact the context now'),
+      } }, ui('compact_now')),
     ]);
   }
 
@@ -2118,10 +2228,10 @@ export function conversation(machineId, sessionId) {
         const confirm = result?.status === 'confirmation_required' ? result.confirmation : null;
         if (confirm?.token && !confirmation) {
           refill(sheet.body, [
-            h('p', { class: 'msg' }, h('b', {}, confirm.title || 'Apply this profile?'), h('br', {}), confirm.message || ''),
+            h('p', { class: 'msg' }, h('b', {}, confirm.title || ui('profile_apply_q')), h('br', {}), confirm.message || ''),
             h('div', { class: 'acts' },
-              h('button', { class: 'btn sec', type: 'button', onclick: () => sheet.close() }, 'Cancel'),
-              h('button', { class: 'btn primary', type: 'button', onclick: () => apply(name, confirm.token).catch((error) => sheet.body.append(failed(error))) }, 'Apply')),
+              h('button', { class: 'btn sec', type: 'button', onclick: () => sheet.close() }, ui('cancel')),
+              h('button', { class: 'btn primary', type: 'button', onclick: () => apply(name, confirm.token).catch((error) => sheet.body.append(failed(error))) }, ui('profile_apply'))),
           ]);
           return;
         }
@@ -2130,7 +2240,7 @@ export function conversation(machineId, sessionId) {
         if (applied) bar.profile = name;
         const notes = result?.notes || [];
         refill(sheet.body, [
-          h('p', { class: 'msg' }, applied ? of.using(name) : `“${name}” was not applied.`),
+          h('p', { class: 'msg' }, applied ? of.using(name) : ui('profile_not_applied', { name })),
           notes.map((n) => h('p', { class: `line ${n.level === 'warning' ? 'warn' : ''}` }, n.text)),
         ]);
         refreshAgent();
@@ -2146,7 +2256,7 @@ export function conversation(machineId, sessionId) {
       });
       refill(sheet.body, list.names.length
         ? searchable({
-          search: 'Search profiles', noun: 'profiles', headline: 'No profile matches', every: 'Show every profile',
+          search: ui('profiles_search'), noun: 'profiles', headline: ui('profiles_none'), every: ui('profiles_every'),
           groups: [{ rows: list.names.map(row) }],
         })
         : h('p', { class: 'hint' }, of.empty));
@@ -2156,7 +2266,7 @@ export function conversation(machineId, sessionId) {
   }
 
   async function showAgents() {
-    const sheet = openSheet('Subagents', h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading…'));
+    const sheet = openSheet(ui('subagents'), h('p', { class: 'loading' }, icon('spin', 'spin'), ui('loading')));
     const draw = async () => {
       try {
         const agents = (await ask('list_subagents'))?.agents || [];
@@ -2166,8 +2276,8 @@ export function conversation(machineId, sessionId) {
           const live = isLiveAgent(a);
           return h('li', { class: live ? 'live' : '' },
             h('div', { class: 'rh' }, h('b', {}, a.agent || a.id), h('span', { class: `st ${live ? 'working' : a.status === 'failed' ? 'error' : 'on'}` }, a.status)),
-            h('p', { class: 'd' }, [a.lastStep?.label || a.lastStep?.text || a.label, a.activeTool ? `running ${a.activeTool}` : ''].filter(Boolean).join(' · ')),
-            h('p', { class: 'meta' }, [a.model, a.thinking, a.turns != null ? `${a.turns} turns` : '', a.toolCalls != null ? `${a.toolCalls} tools` : '', money(a.usage?.cost)].filter(Boolean).join(' · ')),
+            h('p', { class: 'd' }, [a.lastStep?.label || a.lastStep?.text || a.label, a.activeTool ? ui('agent_running', { tool: a.activeTool }) : ''].filter(Boolean).join(' · ')),
+            h('p', { class: 'meta' }, [a.model, a.thinking, a.turns != null ? uiCount('agent_turns', a.turns) : '', a.toolCalls != null ? uiCount('agent_tools', a.toolCalls) : '', money(a.usage?.cost)].filter(Boolean).join(' · ')),
             live ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {
               e.currentTarget.disabled = true;
               try {
@@ -2176,8 +2286,8 @@ export function conversation(machineId, sessionId) {
                 sheet.body.append(h('p', { class: 'err' }, error.message));
               }
               draw();
-            } }, 'Cancel') : null);
-        })) : h('p', { class: 'hint' }, 'No subagents in this session.'));
+            } }, ui('cancel')) : null);
+        })) : h('p', { class: 'hint' }, ui('subagents_none')));
       } catch (error) {
         refill(sheet.body, h('p', { class: 'err' }, error.message));
       }
@@ -2186,7 +2296,7 @@ export function conversation(machineId, sessionId) {
   }
 
   async function showJobs() {
-    const sheet = openSheet('Background processes', h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading…'));
+    const sheet = openSheet(ui('jobs'), h('p', { class: 'loading' }, icon('spin', 'spin'), ui('loading')));
     const draw = async () => {
       try {
         const jobs = (await ask('list_jobs'))?.jobs || [];
@@ -2197,19 +2307,19 @@ export function conversation(machineId, sessionId) {
           const out = h('div', { class: 'tool-detail', hidden: true });
           return h('li', { class: live ? 'live' : '' },
             h('div', { class: 'rh' }, h('b', {}, j.label || j.id), h('span', { class: `st ${live ? 'working' : j.exitCode && j.exitCode !== 0 ? 'error' : 'on'}` }, j.exitCode != null && !live ? `${j.status} · ${typeof j.exitCode === 'object' ? JSON.stringify(j.exitCode) : j.exitCode}` : j.status)),
-            h('p', { class: 'meta' }, [validTime(j.startedAt) ? `started ${ago(j.startedAt)} ago` : '', validTime(j.endedAt) ? `ended ${ago(j.endedAt)} ago` : ''].filter(Boolean).join(' · ')),
+            h('p', { class: 'meta' }, [validTime(j.startedAt) ? ui('job_started', { ago: ago(j.startedAt) }) : '', validTime(j.endedAt) ? ui('job_ended', { ago: ago(j.endedAt) }) : ''].filter(Boolean).join(' · ')),
             h('div', { class: 'acts' },
               h('button', { class: 'btn sec small', type: 'button', onclick: async () => {
                 out.hidden = !out.hidden;
                 if (out.hidden) return;
-                out.replaceChildren(h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading output…'));
+                out.replaceChildren(h('p', { class: 'loading' }, icon('spin', 'spin'), ui('loading_output')));
                 try {
                   const data = await ask('get_job_output', { id: j.id });
-                  out.replaceChildren(h('pre', {}, String(data?.output ?? data?.text ?? '').split('\n').slice(-OUTPUT_LINES).join('\n') || '(no output)'));
+                  out.replaceChildren(h('pre', {}, String(data?.output ?? data?.text ?? '').split('\n').slice(-OUTPUT_LINES).join('\n') || ui('no_output')));
                 } catch (error) {
                   out.replaceChildren(h('p', { class: 'err' }, error.message));
                 }
-              } }, 'Output'),
+              } }, ui('output')),
               live ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {
                 e.currentTarget.disabled = true;
                 try {
@@ -2218,9 +2328,9 @@ export function conversation(machineId, sessionId) {
                   sheet.body.append(h('p', { class: 'err' }, error.message));
                 }
                 draw();
-              } }, 'Stop') : null),
+              } }, ui('stop')) : null),
             out);
-        })) : h('p', { class: 'hint' }, 'No background processes in this session.'));
+        })) : h('p', { class: 'hint' }, ui('jobs_none')));
       } catch (error) {
         refill(sheet.body, h('p', { class: 'err' }, error.message));
       }
@@ -2229,7 +2339,7 @@ export function conversation(machineId, sessionId) {
   }
 
   async function showChanges() {
-    const sheet = openSheet('Changes', h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading changes…'));
+    const sheet = openSheet(ui('changes'), h('p', { class: 'loading' }, icon('spin', 'spin'), ui('loading_changes')));
     try {
       const changes = (await ask('get_changes')) || { roots: [], files: [] };
       bar.changes = changes;
@@ -2237,7 +2347,7 @@ export function conversation(machineId, sessionId) {
       const roots = new Map((changes.roots || []).map((r) => [r.id, r.label]));
       const files = changes.files || [];
       if (!files.length) {
-        refill(sheet.body, h('p', { class: 'hint' }, 'No uncommitted changes.'));
+        refill(sheet.body, h('p', { class: 'hint' }, ui('changes_none')));
         return;
       }
       refill(sheet.body, [
@@ -2250,7 +2360,7 @@ export function conversation(machineId, sessionId) {
               diff.hidden = !open;
               button.setAttribute('aria-expanded', String(open));
               if (!open || diff.childNodes.length) return;
-              diff.append(h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading the diff…'));
+              diff.append(h('p', { class: 'loading' }, icon('spin', 'spin'), ui('loading_diff')));
               try {
                 const data = await ask('get_change_diff', { root: f.root, path: f.path });
                 diff.replaceChildren(...diffNodes(data));
@@ -2266,7 +2376,7 @@ export function conversation(machineId, sessionId) {
             return h('li', { class: 'tool' }, button, diff);
           })),
         ]),
-        changes.truncated ? h('p', { class: 'line' }, `Showing the first ${files.length} changed files.`) : null,
+        changes.truncated ? h('p', { class: 'line' }, uiCount('changes_first', files.length)) : null,
       ]);
     } catch (error) {
       refill(sheet.body, h('p', { class: 'err' }, error.message));
@@ -2333,9 +2443,9 @@ export function conversation(machineId, sessionId) {
       c.gone = true;
       tx.replaceChildren(h('div', { class: 'empty' },
         h('span', { class: 'tile' }, icon('inbox')),
-        h('h2', {}, 'This session isn’t there'),
-        h('p', {}, `It ended, or it was closed on ${machine?.name || 'its machine'}.`),
-        h('a', { class: 'btn', href: '#/' }, icon('back'), 'Back to Inbox')));
+        h('h2', {}, ui('gone_title')),
+        h('p', {}, ui('gone_body', { machine: machine?.name || ui('its_machine') })),
+        h('a', { class: 'btn', href: '#/' }, icon('back'), ui('back_to_inbox'))));
     }
     drawChrome();
   }
@@ -2390,8 +2500,8 @@ export function joinPath(path, name) {
 }
 
 function machineStatus(machine) {
-  if (machine.status === 'connected') return { text: 'Online', tone: 'on', icon: 'check' };
-  if (machine.status === 'connecting') return { text: 'Connecting…', tone: 'wait', icon: 'spin' };
+  if (machine.status === 'connected') return { text: ui('machine_online'), tone: 'on', icon: 'check' };
+  if (machine.status === 'connecting') return { text: ui('machine_connecting'), tone: 'wait', icon: 'spin' };
   return { text: unreachableText(machine), tone: 'off', icon: 'off' };
 }
 
@@ -2400,9 +2510,9 @@ function sessionCounts(machine) {
   const working = sessions.filter((s) => s.state === 'working').length;
   const need = sessions.filter((s) => s.state === 'waiting').length;
   const parts = [];
-  if (working) parts.push(`${working} working`);
-  if (need) parts.push(`${need} ${need === 1 ? 'needs' : 'need'} you`);
-  if (!parts.length) parts.push(plural(sessions.length, 'session'));
+  if (working) parts.push(ui('working_n', { n: working }));
+  if (need) parts.push(ui(need === 1 ? 'need_one' : 'need_many', { n: need }));
+  if (!parts.length) parts.push(uiCount('sessions', sessions.length));
   return parts.join(', ');
 }
 
@@ -2414,7 +2524,7 @@ function machinesScreen() {
   const startButton = h('button', { class: 'btn primary', type: 'button', onclick: start });
   const openError = h('p', { class: 'err', role: 'alert' });
   screen.replaceChildren(
-    navbar('Machines'),
+    navbar(ui('nav_machines')),
     h('main', {}, h('div', { class: 'scroll split' }, machineList, folders), h('div', { class: 'foot' }, openError, startButton)),
   );
 
@@ -2458,12 +2568,12 @@ function machinesScreen() {
     try {
       const data = await request('api/open', { machine: machine.id, cwd: pick.path });
       if (left) return;
-      if (!data?.session) throw new Error(`${machine.name} didn't say which session it started.`);
+      if (!data?.session) throw new Error(ui('start_no_session', { machine: machine.name }));
       location.hash = sessionHref(machine.id, data.session);
       return;
     } catch (error) {
       if (left) return;
-      openError.textContent = `Couldn't start a session: ${error.message}`;
+      openError.textContent = ui('start_failed', { message: error.message });
     }
     pick.opening = false;
     drawFoot();
@@ -2483,7 +2593,7 @@ function machinesScreen() {
 
   function drawMachines() {
     if (!state.machines) {
-      refill(machineList, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading machines…'));
+      refill(machineList, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading_machines')));
       return;
     }
     if (!pick.machine || selected()?.status !== 'connected') {
@@ -2507,17 +2617,17 @@ function machinesScreen() {
       },
       h('span', { class: 'oi' }, icon(machine.status === 'unreachable' ? 'off' : osIcon(machine.os))),
       h('span', { class: 'ol' },
-        h('b', {}, machine.name, machine.host ? h('span', { class: 'tag' }, 'Host') : null),
+        h('b', {}, machine.name, machine.host ? h('span', { class: 'tag' }, ui('host_tag')) : null),
         h('span', { id: descId }, [osName(machine.os), status.text, machine.status === 'connected' ? sessionCounts(machine) : null].filter(Boolean).join(' · '))),
       h('span', { class: 'radio' })));
     });
     refill(machineList, [
-      h('h2', { class: 'label eyebrow', id: 'start-on' }, 'Start a session on'),
+      h('h2', { class: 'label eyebrow', id: 'start-on' }, ui('start_on')),
       state.machines.length
         ? h('ul', { class: 'opts', role: 'radiogroup', 'aria-labelledby': 'start-on', onkeydown: radioKeys }, items)
-        : h('p', { class: 'hint' }, 'No machines yet. Add them in Gentle Shell on a computer: Settings › Remote access.'),
+        : h('p', { class: 'hint' }, ui('machines_none')),
       state.machines.length && !state.machines.some((m) => m.status === 'connected')
-        ? h('p', { class: 'hint' }, 'No machine is connected right now. Sessions can start once one is back.')
+        ? h('p', { class: 'hint' }, ui('machines_none_connected'))
         : null,
     ]);
   }
@@ -2536,28 +2646,28 @@ function machinesScreen() {
     const inList = new Set(dirs.map((e) => joinPath(pick.path || '', e.name)));
     const recent = [...new Set((machine.sessions || []).map((s) => s.cwd).filter(Boolean))].filter((cwd) => !inList.has(cwd)).slice(0, 5);
     const children = [
-      h('h2', { class: 'label eyebrow', id: 'folder-on' }, `Folder on ${machine.name}`),
+      h('h2', { class: 'label eyebrow', id: 'folder-on' }, ui('folder_on', { machine: machine.name })),
       h('div', { class: 'where-row' },
         pick.path ? pathView(pick.path) : h('span', { class: 'path' }, '~'),
-        h('button', { class: 'btn sec small', type: 'button', disabled: !parent || pick.loading, 'data-key': 'up', onclick: () => browse(parent) }, icon('up'), 'Up')),
+        h('button', { class: 'btn sec small', type: 'button', disabled: !parent || pick.loading, 'data-key': 'up', onclick: () => browse(parent) }, icon('up'), ui('folder_up'))),
     ];
     if (recent.length) {
       children.push(h('h2', { class: 'label eyebrow' }, ui('recent')),
-        h('ul', { class: 'opts', 'aria-label': 'Recent folders' }, recent.map((cwd) => h('li', {}, h('button', {
+        h('ul', { class: 'opts', 'aria-label': ui('recent_folders') }, recent.map((cwd) => h('li', {}, h('button', {
           class: 'opt compact', type: 'button', 'data-key': `r-${cwd}`, onclick: () => browse(cwd),
         }, h('span', { class: 'oi' }, icon('folder')), h('span', { class: 'ol' }, h('b', {}, basename(cwd)), pathView(cwd, false)), icon('chev', 'go'))))));
     }
     if (pick.loading) {
-      children.push(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Reading the folder…'));
+      children.push(h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('folder_reading')));
     } else if (pick.error) {
-      children.push(h('p', { class: 'err', role: 'alert' }, `Couldn't read the folder: ${pick.error}`),
-        h('button', { class: 'btn sec small', type: 'button', onclick: () => browse(pick.path || '') }, 'Try again'));
+      children.push(h('p', { class: 'err', role: 'alert' }, ui('folder_failed', { message: pick.error })),
+        h('button', { class: 'btn sec small', type: 'button', onclick: () => browse(pick.path || '') }, ui('try_again')));
     } else if (pick.entries) {
       children.push(h('h2', { class: 'label eyebrow' }, ui('in_folder', { folder: basename(pick.path) })), dirs.length
-        ? h('ul', { class: 'opts', 'aria-label': `Folders in ${basename(pick.path)}` }, dirs.map((entry) => h('li', {}, h('button', {
+        ? h('ul', { class: 'opts', 'aria-label': ui('folders_in', { folder: basename(pick.path) }) }, dirs.map((entry) => h('li', {}, h('button', {
           class: 'opt compact', type: 'button', 'data-key': `f-${entry.name}`, onclick: () => browse(joinPath(pick.path, entry.name)),
-        }, h('span', { class: 'oi' }, icon('folder')), h('span', { class: 'ol' }, h('b', {}, entry.name, entry.repo ? h('span', { class: 'tag' }, 'Repo') : null)), icon('chev', 'go')))))
-        : h('p', { class: 'hint' }, 'No folders inside this one.'));
+        }, h('span', { class: 'oi' }, icon('folder')), h('span', { class: 'ol' }, h('b', {}, entry.name, entry.repo ? h('span', { class: 'tag' }, ui('repo_tag')) : null)), icon('chev', 'go')))))
+        : h('p', { class: 'hint' }, ui('folders_none')));
     }
     refill(folders, children);
   }
@@ -2567,8 +2677,8 @@ function machinesScreen() {
     const ready = machine?.status === 'connected' && pick.path && !pick.loading;
     startButton.disabled = !ready || pick.opening;
     startButton.textContent = pick.opening
-      ? 'Starting…'
-      : ready ? `Start in ${basename(pick.path)}` : 'Start a session';
+      ? ui('starting')
+      : ready ? ui('start_in', { folder: basename(pick.path) }) : ui('start_session');
   }
 
   function draw() {
@@ -2589,21 +2699,7 @@ function machinesScreen() {
 // ---------------------------------------------------------------------------
 // Private bots: one bot's assignments on its owning machine, as Inbox cards.
 
-// The language the catalog answers in; screens in it say so (`lang`), so a
-// screen reader pronounces them right.
-let botLang = 'en';
-const botTexts = (() => {
-  const source = globalThis.document?.getElementById('bot-text');
-  // An installed app may still have the older shell cached during an update.
-  if (!source) return null;
-  const catalogs = JSON.parse(source.textContent);
-  const language = navigator.language.toLowerCase().split('-')[0];
-  if (catalogs[language]) botLang = language;
-  return { ...catalogs.en, ...catalogs[language] };
-})();
-
-// The code block's copy action, in the page's own words.
-setCopyLabels({ copy: ui('copy_code'), copied: ui('copied') });
+// The bots' words come from the catalog (`botTexts`, `useLanguage` above).
 
 // Deliberately page-memory only: private text never goes in browser storage.
 const pendingBots = new Map(); // key(machine, bot) -> the submission not yet confirmed
@@ -2938,7 +3034,7 @@ function newBotSheet(texts, machines) {
       },
       h('span', { class: 'oi' }, icon(machine.status === 'unreachable' ? 'off' : osIcon(machine.os))),
       h('span', { class: 'ol' },
-        h('b', {}, machine.name, machine.host ? h('span', { class: 'tag' }, 'Host') : null),
+        h('b', {}, machine.name, machine.host ? h('span', { class: 'tag' }, ui('host_tag')) : null),
         h('span', {}, [osName(machine.os), status.text, machine.status === 'connected' ? sessionCounts(machine) : null].filter(Boolean).join(' · '))),
       h('span', { class: 'radio' })));
     });
@@ -2978,7 +3074,7 @@ function newBotSheet(texts, machines) {
         ? h('ul', { class: 'opts', 'aria-label': on }, dirs.map((entry) => h('li', {}, h('button', {
           class: 'opt compact', type: 'button', onclick: () => browse(joinPath(pick.path || '', entry.name)),
         }, h('span', { class: 'oi' }, icon('folder')),
-        h('span', { class: 'ol' }, h('b', {}, entry.name, entry.repo ? h('span', { class: 'tag' }, 'Repo') : null)), icon('chev', 'go')))))
+        h('span', { class: 'ol' }, h('b', {}, entry.name, entry.repo ? h('span', { class: 'tag' }, ui('repo_tag')) : null)), icon('chev', 'go')))))
         : h('p', { class: 'hint' }, t('new_folder_empty')));
     }
     children.push(h('button', {
@@ -3560,11 +3656,11 @@ function resetText(at) {
   if (typeof at !== 'number' || !Number.isFinite(at)) return '';
   const ms = at < 1e12 ? at * 1000 : at;
   const s = Math.round((ms - Date.now()) / 1000);
-  if (s <= 0) return 'resets now';
+  if (s <= 0) return ui('reset_now');
   const d = Math.floor(s / 86400);
   const hours = Math.floor((s % 86400) / 3600);
   const m = Math.floor((s % 3600) / 60);
-  return `resets in ${d ? `${d}d ${hours}h` : hours ? `${hours}h ${m}m` : `${m}m`}`;
+  return ui('reset_in', { time: d ? ui('time_dh', { d, h: hours }) : hours ? ui('time_hm', { h: hours, m }) : ui('time_m', { n: m }) });
 }
 
 export function usageRows(data) {
@@ -3591,7 +3687,7 @@ function statsScreen() {
   const body = h('div', { class: 'scroll grid2' });
   const asked = new Map(); // machine id -> {loading, error, usage, stats, session}
   let left = false;
-  screen.replaceChildren(navbar('Stats'), h('main', {}, body));
+  screen.replaceChildren(navbar(ui('nav_stats')), h('main', {}, body));
 
   async function load(machine, refresh = false) {
     const session = (machine.sessions || []).find((x) => x.state === 'working') || (machine.sessions || [])[0];
@@ -3616,11 +3712,11 @@ function statsScreen() {
       p.status && !/^(ok|ready|fresh)$/i.test(p.status) ? h('p', { class: 'line warn' }, p.status) : null,
       p.limits.map((l) => h('div', { class: 'limit' },
         (l.name && l.name !== (PROVIDER_NAMES[p.provider] || p.provider)) || l.reached
-          ? h('p', { class: 'lname' }, l.name, l.reached ? h('span', { class: 'tag bad' }, 'Limit reached') : null) : null,
+          ? h('p', { class: 'lname' }, l.name, l.reached ? h('span', { class: 'tag bad' }, ui('limit_reached')) : null) : null,
         l.windows.map((w) => h('div', { class: 'win' },
-          h('div', { class: 'wl' }, h('span', {}, w.label), h('b', {}, `${Math.round(w.percent)}% used`)),
-          h('div', { class: `meter${w.percent >= 90 ? ' bad' : w.percent >= 70 ? ' warn' : ''}`, role: 'meter', 'aria-valuenow': String(Math.round(w.percent)), 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-label': `${w.label} used` }, h('span', { style: `width:${w.percent}%` })),
-          w.reset ? h('p', { class: 'meta' }, `${Math.round(100 - w.percent)}% left · ${w.reset}`) : null)))));
+          h('div', { class: 'wl' }, h('span', {}, w.label), h('b', {}, ui('usage_used', { n: Math.round(w.percent) }))),
+          h('div', { class: `meter${w.percent >= 90 ? ' bad' : w.percent >= 70 ? ' warn' : ''}`, role: 'meter', 'aria-valuenow': String(Math.round(w.percent)), 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-label': ui('usage_window_used', { label: w.label }) }, h('span', { style: `width:${w.percent}%` })),
+          w.reset ? h('p', { class: 'meta' }, ui('usage_left', { n: Math.round(100 - w.percent), reset: w.reset })) : null)))));
   }
 
   function statsCard(stats, project) {
@@ -3633,19 +3729,19 @@ function statsScreen() {
     return h('section', { class: 'usage' },
       h('h3', {}, ui('stats_project', { project: project || ui('this_project'), range: stats.range === 'all' ? ui('range_all') : ui('range_last', { range: stats.range || '7d' }) })),
       h('div', { class: 'kvs' },
-        row('Cost', money(Number(totals.cost)) || '$0'),
-        row('Tokens', count(totals.totalTokens)),
-        row('Input · output', `${count(totals.inputTokens)} · ${count(totals.outputTokens)}`),
-        row('Cache read · write', `${count(totals.cacheReadTokens)} · ${count(totals.cacheWriteTokens)}`),
-        row('Sessions · messages', `${count(totals.sessions)} · ${count(totals.messages)}`)),
-      days.length ? [h('div', { class: 'days', role: 'img', 'aria-label': 'Tokens by day' }, days.map((d, i) => h('span', { class: `day${i === days.length - 1 ? ' today' : ''}`, title: `${d.day}: ${count(d.tokens)} tokens`, style: `height:${Math.max(4, ((Number(d.tokens) || 0) / most) * 100)}%` }))),
+        row(ui('stat_cost'), money(Number(totals.cost)) || '$0'),
+        row(ui('usage_tokens'), count(totals.totalTokens)),
+        row(ui('usage_in_out'), `${count(totals.inputTokens)} · ${count(totals.outputTokens)}`),
+        row(ui('usage_cache_rw'), `${count(totals.cacheReadTokens)} · ${count(totals.cacheWriteTokens)}`),
+        row(ui('usage_sessions_messages'), `${count(totals.sessions)} · ${count(totals.messages)}`)),
+      days.length ? [h('div', { class: 'days', role: 'img', 'aria-label': ui('usage_by_day') }, days.map((d, i) => h('span', { class: `day${i === days.length - 1 ? ' today' : ''}`, title: ui('usage_day_tokens', { day: d.day, tokens: count(d.tokens) }), style: `height:${Math.max(4, ((Number(d.tokens) || 0) / most) * 100)}%` }))),
         h('div', { class: 'axis-days', 'aria-hidden': 'true' }, h('span', {}, String(days[0].day || '').slice(5)), h('span', {}, ui('today')))] : null,
       models.length ? h('ul', { class: 'models' }, models.map((m) => h('li', {}, h('span', {}, m.model), h('b', {}, `${Math.round((Number(m.share) || 0) > 1 ? Number(m.share) : (Number(m.share) || 0) * 100)}% · ${money(Number(m.cost)) || count(m.tokens)}`)))) : null);
   }
 
   function draw() {
     if (!state.machines) {
-      refill(body, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading…'));
+      refill(body, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading')));
       return;
     }
     refill(body, state.machines.map((machine) => {
@@ -3653,14 +3749,14 @@ function statsScreen() {
       const sessions = machine.sessions || [];
       let content;
       if (machine.status !== 'connected') content = h('p', { class: 'hint' }, unreachableText(machine));
-      else if (!sessions.length) content = h('p', { class: 'hint' }, 'Open a session on it to read its subscriptions.');
-      else if (!entry || (entry.loading && !entry.usage)) content = h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Reading its subscriptions…');
-      else if (entry.error && !entry.usage) content = [h('p', { class: 'err' }, entry.error), h('button', { class: 'btn sec small', type: 'button', onclick: () => load(machine) }, 'Try again')];
+      else if (!sessions.length) content = h('p', { class: 'hint' }, ui('usage_open_session'));
+      else if (!entry || (entry.loading && !entry.usage)) content = h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('usage_reading'));
+      else if (entry.error && !entry.usage) content = [h('p', { class: 'err' }, entry.error), h('button', { class: 'btn sec small', type: 'button', onclick: () => load(machine) }, ui('try_again'))];
       else {
         content = [
-          entry.usage.length ? entry.usage.map(usageCard) : h('p', { class: 'hint' }, 'No subscription usage reported.'),
+          entry.usage.length ? entry.usage.map(usageCard) : h('p', { class: 'hint' }, ui('usage_none')),
           statsCard(entry.stats, basename(sessions.find((x) => x.id === entry.session)?.cwd)),
-          h('button', { class: 'btn sec small', type: 'button', disabled: entry.loading, onclick: () => load(machine, true) }, entry.loading ? 'Refreshing…' : 'Refresh'),
+          h('button', { class: 'btn sec small', type: 'button', disabled: entry.loading, onclick: () => load(machine, true) }, ui(entry.loading ? 'refreshing' : 'refresh')),
         ];
       }
       return h('section', {}, h('h2', { class: 'label eyebrow mhead' }, icon(osIcon(machine.os)), machine.name), h('div', { class: 'sgroup stats' }, content));
@@ -3678,28 +3774,29 @@ function statsScreen() {
 
 function settingsScreen() {
   const body = h('div', { class: 'scroll split' });
-  screen.replaceChildren(navbar('Settings'), h('main', {}, body));
+  screen.replaceChildren(navbar(ui('nav_settings')), h('main', {}, body));
   const draw = () => {
     if (!state.machines) {
-      refill(body, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Loading…'));
+      refill(body, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('loading')));
       return;
     }
     const row = (machine) => {
       const status = machineStatus(machine);
       return h('div', { class: 'srow' },
         h('span', { class: 'ci' }, icon(osIcon(machine.os))),
-        h('b', {}, machine.name, machine.host ? h('span', { class: 'tag' }, 'Host') : null),
+        h('b', {}, machine.name, machine.host ? h('span', { class: 'tag' }, ui('host_tag')) : null),
         h('span', { class: 'd' }, [osName(machine.os), sessionCounts(machine)].filter(Boolean).join(' · ')),
         h('span', { class: `st ${status.tone}` }, icon(status.icon, status.tone === 'wait' ? 'spin' : ''), status.tone === 'off' ? ui('not_reachable') : status.text));
     };
     refill(body, [
       h('div', {},
-        h('h2', { class: 'label eyebrow' }, 'Machines'),
+        h('h2', { class: 'label eyebrow' }, ui('nav_machines')),
         h('div', { class: 'sgroup' }, state.machines.length
           ? state.machines.map(row)
-          : h('p', { class: 'hint' }, 'No machines yet. Add them in Gentle Shell on a computer: Settings › Remote access.')),
+          : h('p', { class: 'hint' }, ui('machines_none'))),
         hostMachine() ? h('p', { class: 'hint' }, ui('host_note', { host: hostMachine().name })) : null),
-      h('div', {}, h('h2', { class: 'label eyebrow' }, 'Notifications'), notes),
+      h('div', {}, h('h2', { class: 'label eyebrow' }, ui('notifications')), notes),
+      languageSection(),
     ]);
   };
   // Notifications on this phone: the host pushes a session's title and
@@ -3730,12 +3827,12 @@ function settingsScreen() {
   function drawNotes() {
     const st = push.status;
     if (!st) {
-      refill(notes, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), 'Checking this phone…'));
+      refill(notes, h('p', { class: 'loading', role: 'status' }, icon('spin', 'spin'), ui('push_checking')));
       return;
     }
     if (!st.supported) {
       refill(notes, h('div', { class: 'unsupported' }, icon('bell'), h('b', {}, ui('push_unsupported_title')),
-        h('p', {}, 'This browser can’t receive notifications here. On Android use Chrome; on an iPhone, add this page to the Home Screen first.')));
+        h('p', {}, ui('push_unsupported_body'))));
       return;
     }
     const on = Boolean(st.subscribed);
@@ -3743,10 +3840,10 @@ function settingsScreen() {
       h('button', { class: 'srow', type: 'button', role: 'switch', 'aria-checked': String(on), disabled: push.busy, 'data-key': 'push',
         onclick: () => act(on ? pushOff : pushOn) },
       h('span', { class: 'ci' }, icon('bell')),
-      h('b', {}, 'Notify this phone'),
-      h('span', { class: 'd' }, st.permission === 'denied' ? 'Blocked in the browser’s site settings' : 'When a session needs you, stops with an error or finishes. Only its title and state; Approve or Deny right from the notification.'),
+      h('b', {}, ui('push_notify')),
+      h('span', { class: 'd' }, ui(st.permission === 'denied' ? 'push_blocked' : 'push_hint')),
       h('span', { class: `toggle${on ? ' on' : ''}`, 'aria-hidden': 'true' })),
-      on ? h('button', { class: 'btn sec small', type: 'button', disabled: push.busy, onclick: () => act(pushTest) }, 'Send a test') : null,
+      on ? h('button', { class: 'btn sec small', type: 'button', disabled: push.busy, onclick: () => act(pushTest) }, ui('push_send_test')) : null,
       push.note ? h('p', { class: 'hint', role: 'status' }, push.note) : null,
       push.error || st.error ? h('p', { class: 'err', role: 'alert' }, push.error || st.error) : null,
     ]);
@@ -3754,6 +3851,35 @@ function settingsScreen() {
   draw();
   readPush();
   return { machines: draw };
+}
+
+// A language's name in itself (`Español`), from the browser.
+function languageName(code) {
+  try {
+    const name = new Intl.DisplayNames([code], { type: 'language' }).of(code);
+    return name.charAt(0).toLocaleUpperCase(code) + name.slice(1);
+  } catch {
+    return code;
+  }
+}
+
+// The language picker: this phone's own choice, kept on it. Choosing draws the
+// screen again in that language. Nothing to pick without the catalogs.
+function languageSection() {
+  if (!catalogs) return null;
+  const chosen = savedLanguage();
+  const options = [SYSTEM_LANGUAGE, ...Object.keys(catalogs)];
+  return h('div', {},
+    h('h2', { class: 'label eyebrow', id: 'language-h' }, ui('language')),
+    h('div', { class: 'sgroup', role: 'radiogroup', 'aria-labelledby': 'language-h' }, options.map((code) => h('button', {
+      class: 'srow', type: 'button', role: 'radio', 'aria-checked': String(code === chosen), 'data-key': `lang-${code}`,
+      onclick: () => {
+        saveLanguage(code);
+        useLanguage(code);
+        route();
+      },
+    }, h('b', {}, code === SYSTEM_LANGUAGE ? ui('language_system') : languageName(code)), code === chosen ? icon('check', 'go') : null))),
+    h('p', { class: 'hint' }, ui('language_hint')));
 }
 
 // The base64url `key` as the bytes `subscribe` takes.
@@ -3777,7 +3903,7 @@ async function pushStatus() {
 
 async function pushOn() {
   const permission = await Notification.requestPermission();
-  if (permission !== 'granted') throw new Error('Notifications are blocked for this site. Allow them in the browser’s site settings, then try again.');
+  if (permission !== 'granted') throw new Error(ui('push_blocked_error'));
   const { key } = await request('api/push');
   const registration = await navigator.serviceWorker.ready;
   const wanted = keyBytes(key);
@@ -3790,7 +3916,7 @@ async function pushOn() {
   }
   subscription ||= await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: wanted });
   await request('api/push', { subscribe: subscription.toJSON() });
-  return 'This phone will be notified.';
+  return ui('push_on');
 }
 
 async function pushOff() {
@@ -3800,15 +3926,15 @@ async function pushOff() {
     await request('api/push', { unsubscribe: subscription.endpoint });
     await subscription.unsubscribe();
   }
-  return 'Notifications are off on this phone.';
+  return ui('push_off');
 }
 
 async function pushTest() {
   const registration = await navigator.serviceWorker.ready;
   const subscription = await registration.pushManager.getSubscription();
-  if (!subscription) throw new Error('This phone isn’t subscribed.');
+  if (!subscription) throw new Error(ui('push_not_subscribed'));
   await request('api/push', { test: subscription.endpoint });
-  return 'The push service took it: it should arrive in a few seconds.';
+  return ui('push_test_sent');
 }
 
 // ---------------------------------------------------------------------------

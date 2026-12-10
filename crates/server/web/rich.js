@@ -166,18 +166,26 @@ function listItem({ lines }) {
   if (!task) return h('li', {}, parts);
   const done = task[1] !== ' ';
   return h('li', { class: `task${done ? ' done' : ''}` },
-    h('span', { class: `cb${done ? ' on' : ''}`, role: 'img', 'aria-label': done ? 'Done' : 'Not done' }, done ? icon('check') : null),
+    h('span', { class: `cb${done ? ' on' : ''}`, role: 'img', 'aria-label': word(done ? 'md_done' : 'md_not_done') }, done ? icon('check') : null),
     h('span', {}, parts));
 }
 
 function table(head, rows, align) {
   const width = Math.max(head.length, ...rows.map((r) => r.length));
   const cell = (tag, text, i) => h(tag, align[i] ? { style: `text-align:${align[i]}` } : {}, inline(text ?? ''));
-  return h('div', { class: 'tbl', role: 'region', 'aria-label': 'Table', tabindex: '0' },
+  return h('div', { class: 'tbl', role: 'region', 'aria-label': word('kind_table'), tabindex: '0' },
     h('table', {},
       h('thead', {}, h('tr', {}, Array.from({ length: width }, (_, i) => cell('th', head[i], i)))),
       h('tbody', {}, rows.map((r) => h('tr', {}, Array.from({ length: width }, (_, i) => cell('td', r[i], i)))))));
 }
+
+// The page's own words (`phone.ui.*`), read through the app's `ui(name)`; a
+// text it has none for reads as its name, as in the app.
+let words = null;
+export function useWords(ui) {
+  words = ui;
+}
+const word = (name) => (typeof words === 'function' ? words(name) : name);
 
 // The code block's words, set by the page (`phone.ui.*`): without them it has
 // no copy action, and a page that cannot write to the clipboard gets none either.
@@ -212,7 +220,7 @@ function copyButton(code) {
 function codeBlock(code, lang) {
   if (lang === 'mermaid') {
     const spec = mermaidDiagram(code);
-    if (spec) return h('figure', { class: 'md-diagram' }, diagramView(spec), h('figcaption', {}, 'Mermaid diagram'));
+    if (spec) return h('figure', { class: 'md-diagram' }, diagramView(spec, { ui: words }), h('figcaption', {}, word('md_mermaid')));
   }
   const copy = copyButton(code);
   const head = lang || copy
