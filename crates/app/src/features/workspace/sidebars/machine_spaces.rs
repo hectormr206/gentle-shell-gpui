@@ -1047,7 +1047,7 @@ impl Workspace {
                 detached,
             } = inside;
             for (n, session) in sessions.into_iter().enumerate() {
-                let at = session.at(&saved);
+                let at = session.at(saved);
                 guide = guide.child(self.remote_session_row(
                     format!("{ix}-w{w}-{n}"),
                     at,
@@ -2223,7 +2223,7 @@ mod tests {
         assert_eq!(roots, ["/srv/web"]);
         assert!(saved_pins(&workspace, &mut cx).is_empty());
         assert!(workspace.read_with(&cx, |ws, _| ws.save_task.is_some()));
-        assert!(cx.debug_bounds("sidebar-remote-session-0-0").is_some());
+        assert!(cx.debug_bounds("sidebar-remote-session-0-0-0").is_some());
         sent_nothing(&saved.fingerprint, &received, &mut cx);
     }
 
@@ -2302,16 +2302,18 @@ mod tests {
             "machine-workspace-0-2",
             "sidebar-remote-session-0-w0-0",
             "sidebar-remote-session-0-w1-0",
-            // The machine's own list: the sibling folder and the unsaid one.
-            "sidebar-remote-session-0-0",
-            "sidebar-remote-session-0-1",
+            // The machine's own list: the sibling folder, grouped by it,
+            // and the unsaid one, loose.
+            "sidebar-remote-session-0-0-0",
+            "sidebar-remote-session-0-loose-0",
         ] {
             assert!(cx.debug_bounds(row).is_some(), "{row} isn't drawn");
         }
         for row in [
             "machine-workspace-0-3",
             "sidebar-remote-session-0-w0-1",
-            "sidebar-remote-session-0-2",
+            "sidebar-remote-session-0-0-1",
+            "sidebar-remote-session-0-loose-1",
             "machine-no-sessions",
         ] {
             assert!(cx.debug_bounds(row).is_none(), "{row} is drawn");
@@ -2369,7 +2371,9 @@ mod tests {
             })
         });
         draw(&mut cx);
-        assert!(cx.debug_bounds("sidebar-remote-session-0-3").is_some());
+        // The four sessions group by their own folders again, the unsaid one loose.
+        assert!(cx.debug_bounds("sidebar-remote-session-0-2-0").is_some());
+        assert!(cx.debug_bounds("sidebar-remote-session-0-loose-0").is_some());
         assert!(cx.debug_bounds("machine-workspace-0-0").is_some());
         assert!(cx.debug_bounds("machine-workspace-0-1").is_none());
     }
@@ -2567,8 +2571,8 @@ mod tests {
         assert_eq!(name(&mut cx), "docs");
     }
 
-    /// A machine with no workspace of its own lists its sessions flat, in
-    /// its server's order, as before.
+    /// A machine with no workspace of its own lists its sessions grouped by
+    /// the folder each runs in, in its server's order, the unsaid one loose.
     #[gpui_kit::test]
     fn a_machine_without_workspaces_lists_its_sessions_flat(cx: &mut TestAppContext) {
         let sessions = vec![
@@ -2579,15 +2583,15 @@ mod tests {
         let (_workspace, mut cx, _saved, _scratch, _received) = served(cx, "flat", sessions);
         draw(&mut cx);
         let rows: Vec<_> = [
-            "sidebar-remote-session-0-0",
-            "sidebar-remote-session-0-1",
-            "sidebar-remote-session-0-2",
+            "sidebar-remote-session-0-0-0",
+            "sidebar-remote-session-0-1-0",
+            "sidebar-remote-session-0-loose-0",
         ]
         .into_iter()
         .map(|row| cx.debug_bounds(row).expect(row).origin.y)
         .collect();
         assert!(rows.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(cx.debug_bounds("sidebar-remote-session-0-3").is_none());
+        assert!(cx.debug_bounds("sidebar-remote-session-0-loose-1").is_none());
         assert!(cx.debug_bounds("machine-workspace-0-0").is_none());
     }
 
@@ -2922,12 +2926,12 @@ mod tests {
         assert!(cx.debug_bounds("sidebar-remote-session-0-w0-1").is_none());
         drag(
             &mut cx,
-            "sidebar-remote-session-0-0",
+            "sidebar-remote-session-0-0-0",
             "machine-workspace-0-0",
         );
         // Both under it now: the dragged one, in its server's order.
         assert!(cx.debug_bounds("sidebar-remote-session-0-w0-1").is_some());
-        assert!(cx.debug_bounds("sidebar-remote-session-0-0").is_none());
+        assert!(cx.debug_bounds("sidebar-remote-session-0-0-0").is_none());
         let root = Some("/srv/app".to_string());
         assert_eq!(
             saved_pins(&workspace, &mut cx),
@@ -2940,7 +2944,7 @@ mod tests {
             "sidebar-remote-session-0-w0-1",
             "sidebar-machine-0",
         );
-        assert!(cx.debug_bounds("sidebar-remote-session-0-0").is_some());
+        assert!(cx.debug_bounds("sidebar-remote-session-0-0-0").is_some());
         assert!(cx.debug_bounds("sidebar-remote-session-0-w0-1").is_none());
         // The other, back onto the machine too: both flat.
         drag(
@@ -2948,7 +2952,7 @@ mod tests {
             "sidebar-remote-session-0-w0-0",
             "sidebar-machine-0",
         );
-        assert!(cx.debug_bounds("sidebar-remote-session-0-1").is_some());
+        assert!(cx.debug_bounds("sidebar-remote-session-0-1-0").is_some());
         assert!(cx.debug_bounds("sidebar-remote-session-0-w0-0").is_none());
         assert_eq!(
             saved_pins(&workspace, &mut cx),
@@ -2978,7 +2982,7 @@ mod tests {
         let _shell = show_shell(&workspace, &saved, "shell", &mut cx);
         draw(&mut cx);
         let rows: Vec<_> = [
-            "sidebar-remote-session-0-0",
+            "sidebar-remote-session-0-0-0",
             "open-relay-terminal",
             "detached-relay-terminal",
         ]
