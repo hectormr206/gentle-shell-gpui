@@ -27,17 +27,15 @@ use crate::features::workspaces::{
     Badge, MachineItem, SavedMachinePin, SavedMachineWorkspace, unique_name,
 };
 use gentle_core::paths;
-use gentle_core::remote_machines::{self as machines, Pin, Placement, SessionStatus};
+use super::machines::ListedSession;
+use gentle_core::remote_machines::{self as machines, Pin, Placement};
 use gentle_core::workspaces::reorder_workspaces;
-
-/// A machine's session as Machines lists it: its id, title and status.
-pub(super) type Listed = (String, String, Option<SessionStatus>);
 
 /// What Machines lists of a machine: its sessions, its shells open in a
 /// pane (and their titles), and those open in none.
 #[derive(Default)]
 pub(super) struct MachineList {
-    pub sessions: Vec<Listed>,
+    pub sessions: Vec<ListedSession>,
     pub open: Vec<(PaneId, SharedString)>,
     pub detached: Vec<TerminalInfo>,
 }
@@ -752,7 +750,7 @@ impl Workspace {
         &self,
         machine: &str,
         spaces: &[SavedMachineWorkspace],
-        sessions: &[Listed],
+        sessions: &[ListedSession],
         cx: &App,
     ) -> Vec<Placement> {
         let listed = remote::get(cx).and_then(|state| {
@@ -771,7 +769,7 @@ impl Workspace {
         };
         let sessions: Vec<(&str, Option<&str>)> = sessions
             .iter()
-            .map(|(id, _, _)| (id.as_str(), cwd(id)))
+            .map(|session| (session.id.as_str(), cwd(&session.id)))
             .collect();
         let roots: Vec<&str> = spaces.iter().map(|space| space.root.as_str()).collect();
         // None counts as held by a tab: another machine's sessions list
@@ -1048,17 +1046,12 @@ impl Workspace {
                 open: open_shells,
                 detached,
             } = inside;
-            for (n, (id, title, status)) in sessions.into_iter().enumerate() {
-                let at = SessionRef {
-                    machine: saved.fingerprint.clone(),
-                    machine_name: saved.name.clone(),
-                    session: id,
-                    title,
-                };
+            for (n, session) in sessions.into_iter().enumerate() {
+                let at = session.at(&saved);
                 guide = guide.child(self.remote_session_row(
                     format!("{ix}-w{w}-{n}"),
                     at,
-                    status,
+                    session.status,
                     None,
                     cx,
                 ));
@@ -1150,10 +1143,15 @@ impl Workspace {
             .cloned()
             .collect();
         let here = Placement::Workspace(spaces.iter().position(|space| space.root == root)?);
-        let sessions: Vec<Listed> = entry
+        let sessions: Vec<ListedSession> = entry
             .sessions
             .iter()
-            .map(|info| (info.id.clone(), info.title.clone(), None))
+            .map(|info| ListedSession {
+                id: info.id.clone(),
+                title: info.title.clone(),
+                status: None,
+                cwd: info.cwd.clone(),
+            })
             .collect();
         let placed = self.place_in_machine_spaces(machine, &spaces, &sessions, cx);
         let (_, info) = entry
