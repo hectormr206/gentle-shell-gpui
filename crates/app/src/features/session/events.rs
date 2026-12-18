@@ -367,7 +367,11 @@ impl SessionView {
                     if key == "gentle:mode" {
                         self.mode = gentle_core::gentle_state::PermissionMode::from_status(&text);
                     }
-                    self.extension.statuses.insert(key, text);
+                    // TUI-oriented agents color their status: the tooltip and
+                    // the memory chip read plain text, never escape codes.
+                    self.extension
+                        .statuses
+                        .insert(key, gentle_core::text::plain(&text));
                 }
                 None => {
                     self.extension.statuses.remove(&key);

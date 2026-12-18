@@ -14,6 +14,24 @@ pub fn first_line(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// `text` with terminal styling removed: ANSI escape sequences (colors, OSC
+/// hyperlinks) and control characters other than a tab never reach a label or
+/// a tooltip.
+pub fn plain(text: &str) -> String {
+    static ESCAPES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[@-Z\\-_]",
+        )
+        .expect("valid ANSI escape pattern")
+    });
+    static CONTROLS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[\x00-\x08\x0b-\x1f\x7f]").expect("valid control pattern")
+    });
+    CONTROLS
+        .replace_all(&ESCAPES.replace_all(text, ""), "")
+        .into_owned()
+}
+
 /// Elapsed seconds as a clock: `0:07`, `1:42`, `1:02:03`.
 pub fn elapsed_clock(seconds: u64) -> String {
     let (hours, minutes, secs) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
@@ -37,6 +55,21 @@ mod tests {
         assert_eq!(elapsed_clock(3600), "1:00:00");
         assert_eq!(elapsed_clock(3601), "1:00:01");
         assert_eq!(elapsed_clock(3723), "1:02:03");
+    }
+
+    #[test]
+    fn plain_removes_terminal_styling_and_control_characters() {
+        // A TUI-oriented setStatus line, folded into a tooltip, keeps its text.
+        assert_eq!(
+            plain("\x1b[39m\x1b[2mclaude\x1b[22;39m \x1b[38;5;5m3%\x1b[39m"),
+            "claude 3%"
+        );
+        // A hyperlink (OSC 8) and a stray carriage return leave no trace.
+        assert_eq!(plain("\x1b]8;;https://x\x07name\x1b]8;;\x07\r"), "name");
+        // A tab stays: log lines line their columns up with it.
+        assert_eq!(plain("a\tb\x1b[0m"), "a\tb");
+        // Text without styling is untouched.
+        assert_eq!(plain("plain text"), "plain text");
     }
 
     #[test]
