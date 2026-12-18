@@ -36,17 +36,17 @@ pub(super) struct Detached {
 }
 
 /// One of another machine's sessions, as its section lists it.
-struct ListedSession {
-    id: String,
-    title: String,
-    status: Option<SessionStatus>,
+pub(super) struct ListedSession {
+    pub id: String,
+    pub title: String,
+    pub status: Option<SessionStatus>,
     /// The folder it runs in, on its own machine: what groups it.
-    cwd: Option<String>,
+    pub cwd: Option<String>,
 }
 
 impl ListedSession {
     /// It, as a row opens it: that machine's, by its id and title.
-    fn at(&self, machine: &SavedMachine) -> SessionRef {
+    pub(super) fn at(&self, machine: &SavedMachine) -> SessionRef {
         SessionRef {
             machine: machine.fingerprint.clone(),
             machine_name: machine.name.clone(),
