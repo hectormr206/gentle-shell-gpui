@@ -2660,7 +2660,7 @@ mod tests {
 
     /// A machine workspace with nothing inside says so, as a local one
     /// does: not when folded, holding a session, listed by a search that
-    /// hides its sessions, or while its machine is away and can't tell.
+    /// may hide its sessions, or while its machine is away and can't tell.
     #[gpui_kit::test]
     fn an_empty_machine_workspace_says_it_has_no_sessions(cx: &mut TestAppContext) {
         let sessions = vec![listed("inside", Some("/srv/app/src"))];
@@ -2701,13 +2701,13 @@ mod tests {
         cx.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
                 ws.tab_search
-                    .update(cx, |state, cx| state.set_value("app", window, cx))
+                    .update(cx, |state, cx| state.set_value("empt", window, cx))
             })
         });
         draw(&mut cx);
-        assert!(cx.debug_bounds("machine-workspace-0-0").is_some());
+        assert!(cx.debug_bounds("machine-workspace-0-1").is_some());
         assert!(
-            cx.debug_bounds("machine-workspace-no-sessions-0-0")
+            cx.debug_bounds("machine-workspace-no-sessions-0-1")
                 .is_none()
         );
         cx.update(|window, cx| {
