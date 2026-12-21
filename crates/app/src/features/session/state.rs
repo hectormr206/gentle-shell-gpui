@@ -397,6 +397,8 @@ pub(super) struct TurnActivity {
     pub(super) job_commands: HashMap<String, String>,
     /// Helpers (`gentle-agents` widget).
     pub(super) agents: Option<gentle_core::activity::Activity>,
+    /// The turn-ended alert, held until the session has stayed idle.
+    pub(super) turn_end: gentle_core::alert_timing::TurnEndHold,
 }
 
 /// The task list, and how its view folds and moves (see [`view`] for the

@@ -9,6 +9,40 @@ use crate::notifications::Alert;
 /// `NOTIFICATION_TTL_MS`: an occurrence older than this never plays.
 const TTL: Duration = Duration::from_millis(2000);
 
+/// How long a session must stay idle before "finished" is told (desktop alert
+/// and phone notification). A turn that ends and starts again within it (a
+/// background agent's result waking the agent) never finished.
+pub const FINISHED_GRACE: Duration = Duration::from_secs(10);
+
+/// A turn-ended alert waiting out [`FINISHED_GRACE`]. Pure: callers pass the
+/// clock reading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TurnEndHold {
+    due: Option<Instant>,
+}
+
+impl TurnEndHold {
+    /// The turn settled at `now`: its alert is due after the grace.
+    pub fn settled(&mut self, now: Instant) {
+        self.due = Some(now + FINISHED_GRACE);
+    }
+
+    /// The agent started working again: the turn did not end.
+    pub fn started(&mut self) {
+        self.due = None;
+    }
+
+    /// `true` exactly once, when the grace has ended and the session is still
+    /// idle. Background agents or jobs still running drop the alert.
+    pub fn release(&mut self, now: Instant, background_running: bool) -> bool {
+        if self.due.is_none_or(|due| now < due) {
+            return false;
+        }
+        self.due = None;
+        !background_running
+    }
+}
+
 /// `ContextHighLatch`: one alert per high episode. A finite reading below the
 /// threshold rearms it; an unknown reading (`None`, right after a compaction)
 /// keeps it. Call [`ContextLatch::rearm`] after a successful compaction or a
@@ -91,6 +125,32 @@ mod tests {
             t + Duration::from_millis(5800),
             Duration::ZERO
         ));
+    }
+
+    #[test]
+    fn a_turn_end_is_told_only_if_the_session_stays_idle_for_the_grace() {
+        let t = Instant::now();
+        let end = t + FINISHED_GRACE;
+        // Working again within the window: no alert, ever.
+        let mut hold = TurnEndHold::default();
+        hold.settled(t);
+        hold.started();
+        assert!(!hold.release(end, false));
+        // Still idle when the window ends: one alert, after the window.
+        hold.settled(t);
+        assert!(!hold.release(end - Duration::from_millis(1), false));
+        assert!(hold.release(end, false));
+        assert!(!hold.release(end + Duration::from_secs(1), false));
+        // A background agent or job still running: no alert.
+        hold.settled(t);
+        assert!(!hold.release(end, true));
+        assert!(!hold.release(end + Duration::from_secs(1), false));
+        // A timer of an earlier settle never releases a later one early.
+        hold.settled(t);
+        hold.started();
+        hold.settled(t + Duration::from_secs(5));
+        assert!(!hold.release(end, false));
+        assert!(hold.release(end + Duration::from_secs(5), false));
     }
 
     #[test]

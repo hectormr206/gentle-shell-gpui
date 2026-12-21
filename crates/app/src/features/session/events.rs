@@ -129,6 +129,7 @@ impl SessionView {
             effects
         };
         match event["type"].as_str() {
+            Some("agent_start") => self.activity.turn_end.started(),
             Some("queue_update") => {
                 self.activity.queue = gentle_core::message_queue::parse(event);
             }
@@ -248,12 +249,26 @@ impl SessionView {
             // A stopped turn needs no alert: the user just stopped it.
             if event["aborted"] != true {
                 cx.emit(SessionEvent::Activity);
-                let active = window.is_window_active();
-                crate::features::alerts::fire(
-                    gentle_core::notifications::Alert::TurnEnded,
-                    active,
-                    cx,
-                );
+                // A wake-up turn may follow within moments: tell it ended only
+                // if the session is still idle after the grace.
+                self.activity.turn_end.settled(Instant::now());
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor()
+                        .timer(gentle_core::alert_timing::FINISHED_GRACE)
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let tab = this.resources();
+                        let background = tab.agents_running + tab.jobs_running > 0;
+                        if this.activity.turn_end.release(Instant::now(), background) {
+                            crate::features::alerts::fire(
+                                gentle_core::notifications::Alert::TurnEnded,
+                                window.is_window_active(),
+                                cx,
+                            );
+                        }
+                    });
+                })
+                .detach();
             }
         }
         if effects.settled {
