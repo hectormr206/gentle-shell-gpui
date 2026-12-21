@@ -160,11 +160,54 @@ pub fn distro_crumbs(dir: &str, backend: &Backend) -> Option<Vec<Crumb>> {
     Some(crumbs)
 }
 
+/// `dir`'s segments as another machine reads it, one crumb per folder:
+/// its root first (`/`, or a Windows server's drive root `C:/`), then each
+/// name between `/`s. A backslash in a `/`-rooted folder is part of a name,
+/// never a separator ([`crate::remote_path`]); in a drive-rooted one (a
+/// Windows server may report `C:\Users\me`) it separates too, and the
+/// crumbs are spelled with `/`, as [`crate::paths::absolute_folder`] does.
+pub fn remote_crumbs(dir: &str) -> Vec<Crumb> {
+    let windows = match dir.as_bytes() {
+        [drive, b':'] | [drive, b':', b'/' | b'\\', ..] => drive.is_ascii_alphabetic(),
+        _ => false,
+    };
+    let dir = if windows {
+        let dir = dir.replace('\\', "/");
+        if dir.len() == 2 { dir + "/" } else { dir }
+    } else {
+        dir.to_string()
+    };
+    let (root, rest) = match dir.find('/') {
+        Some(0) => ("/", &dir[1..]),
+        Some(at) if windows && at == 2 => (&dir[..=at], &dir[at + 1..]),
+        _ => ("", dir.as_str()),
+    };
+    let mut crumbs = Vec::new();
+    let mut path = root.to_string();
+    if !root.is_empty() {
+        crumbs.push(Crumb {
+            label: root.to_string(),
+            path: path.clone(),
+        });
+    }
+    for part in rest.split('/').filter(|part| !part.is_empty()) {
+        if !path.is_empty() && !path.ends_with('/') {
+            path.push('/');
+        }
+        path.push_str(part);
+        crumbs.push(Crumb {
+            label: part.to_string(),
+            path: path.clone(),
+        });
+    }
+    crumbs
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Crumb, Entry, distro_crumbs, local_crumbs, typed_parent, typed_path, typed_remote_path,
-        visible,
+        Crumb, Entry, distro_crumbs, local_crumbs, remote_crumbs, typed_parent, typed_path,
+        typed_remote_path, visible,
     };
     use crate::backend::Backend;
 
@@ -389,6 +432,69 @@ mod tests {
         assert_eq!(
             distro_crumbs(r"\\wsl.localhost\Ubuntu-24.04\home", &Backend::Local),
             None
+        );
+    }
+
+    /// Another machine's folders split on `/` only, from its root (a
+    /// Windows server's drive root whole), whatever this computer uses.
+    #[test]
+    fn remote_crumbs_split_on_slashes_from_the_root() {
+        let crumbs = |dir: &str| -> Vec<(String, String)> {
+            remote_crumbs(dir)
+                .into_iter()
+                .map(|crumb| (crumb.label, crumb.path))
+                .collect()
+        };
+        let pair = |label: &str, path: &str| (label.to_string(), path.to_string());
+        assert_eq!(
+            crumbs(r"/srv/a\b"),
+            [
+                pair("/", "/"),
+                pair("srv", "/srv"),
+                pair(r"a\b", r"/srv/a\b")
+            ]
+        );
+        assert_eq!(crumbs("/"), [pair("/", "/")]);
+        assert_eq!(
+            crumbs("C:/Users/me"),
+            [
+                pair("C:/", "C:/"),
+                pair("Users", "C:/Users"),
+                pair("me", "C:/Users/me")
+            ]
+        );
+        assert_eq!(crumbs("C:/"), [pair("C:/", "C:/")]);
+    }
+
+    /// A Windows server's folder reported with backslashes splits on them
+    /// too, its crumbs spelled with `/` from its drive root (as
+    /// `paths::absolute_folder` spells its roots); a `/`-rooted folder
+    /// never splits on a backslash.
+    #[test]
+    fn remote_crumbs_split_a_drive_rooted_folder_on_backslashes_too() {
+        let crumbs = |dir: &str| -> Vec<(String, String)> {
+            remote_crumbs(dir)
+                .into_iter()
+                .map(|crumb| (crumb.label, crumb.path))
+                .collect()
+        };
+        let pair = |label: &str, path: &str| (label.to_string(), path.to_string());
+        let users_me = [
+            pair("C:/", "C:/"),
+            pair("Users", "C:/Users"),
+            pair("me", "C:/Users/me"),
+        ];
+        assert_eq!(crumbs(r"C:\Users\me"), users_me);
+        assert_eq!(crumbs(r"C:\Users/me\"), users_me);
+        assert_eq!(crumbs(r"C:\"), [pair("C:/", "C:/")]);
+        assert_eq!(crumbs("C:"), [pair("C:/", "C:/")]);
+        assert_eq!(
+            crumbs(r"/srv\x/a\b"),
+            [
+                pair("/", "/"),
+                pair(r"srv\x", r"/srv\x"),
+                pair(r"a\b", r"/srv\x/a\b")
+            ]
         );
     }
 }
