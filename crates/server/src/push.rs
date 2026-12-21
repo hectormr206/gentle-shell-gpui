@@ -305,7 +305,12 @@ pub fn states(machines: &Value) -> States {
             continue;
         }
         for session in machine["sessions"].as_array().into_iter().flatten() {
-            let state = session["state"].as_str().unwrap_or_default();
+            let state = match session["state"].as_str().unwrap_or_default() {
+                // Idle since its server started again: what ran was
+                // interrupted, not finished. It stays so until it runs.
+                "idle" if session["restored"] == true => "restored",
+                state => state,
+            };
             let title = session["title"]
                 .as_str()
                 .filter(|t| !t.trim().is_empty())
@@ -740,6 +745,49 @@ mod tests {
             held.settle(vec![], &after, t + secs(18)),
             vec![(key, Change::Finished)]
         );
+    }
+
+    #[test]
+    fn a_session_restored_after_a_restart_never_finished() {
+        let key = ("mac".to_string(), "s1".to_string());
+        // Listed as `state`, restored or not (the server clears it when the
+        // session runs again).
+        let at = |state, restored: bool| {
+            let mut list = machines(state);
+            list[0]["sessions"][0]["restored"] = json!(restored);
+            states(&list)
+        };
+        let t = Instant::now();
+        let secs = Duration::from_secs;
+        let step = |held: &mut Held, before: &States, after: &States, at| {
+            held.settle(changes(before, after), after, t + secs(at))
+        };
+        // Its machine's server restarted while it worked.
+        let mut held = Held::default();
+        let (working, restored) = (at("working", false), at("idle", true));
+        assert_eq!(step(&mut held, &working, &restored, 0), vec![]);
+        assert_eq!(step(&mut held, &restored, &restored, 10), vec![]);
+        // A "Finished" held from before the restart is dropped.
+        let idle = at("idle", false);
+        assert_eq!(step(&mut held, &working, &idle, 20), vec![]);
+        assert_eq!(step(&mut held, &idle, &restored, 25), vec![]);
+        assert_eq!(step(&mut held, &restored, &restored, 30), vec![]);
+        assert_eq!(held.next_due(), None);
+        // Awake again without a run: still nothing. Then it works and ends.
+        assert_eq!(step(&mut held, &restored, &idle, 40), vec![]);
+        assert_eq!(step(&mut held, &idle, &working, 41), vec![]);
+        assert_eq!(step(&mut held, &working, &idle, 42), vec![]);
+        assert_eq!(
+            step(&mut held, &idle, &idle, 52),
+            vec![(key.clone(), Change::Finished)]
+        );
+        // A restored session that waits or failed is still said at once.
+        for (state, change) in [("waiting", Change::NeedsYou), ("error", Change::Failed)] {
+            assert_eq!(
+                step(&mut held, &restored, &at(state, true), 60),
+                vec![(key.clone(), change)]
+            );
+        }
     }
 
     #[test]
