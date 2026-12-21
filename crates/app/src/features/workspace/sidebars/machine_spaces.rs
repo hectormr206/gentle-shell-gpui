@@ -16,6 +16,7 @@
 use super::super::badge::BadgeTarget;
 use super::super::badge::{Mark, workspace_avatar};
 use super::super::{AddMenu, AddMenuAction, SpaceMenuItem, deferred_item};
+use super::machines::ListedSession;
 use super::parts::ROW;
 use super::*;
 use crate::features::explorer::{ExplorerEvent, ExplorerView};
@@ -27,7 +28,6 @@ use crate::features::workspaces::{
     Badge, MachineItem, SavedMachinePin, SavedMachineWorkspace, unique_name,
 };
 use gentle_core::paths;
-use super::machines::ListedSession;
 use gentle_core::remote_machines::{self as machines, Pin, Placement};
 use gentle_core::workspaces::reorder_workspaces;
 
@@ -2373,7 +2373,10 @@ mod tests {
         draw(&mut cx);
         // The four sessions group by their own folders again, the unsaid one loose.
         assert!(cx.debug_bounds("sidebar-remote-session-0-2-0").is_some());
-        assert!(cx.debug_bounds("sidebar-remote-session-0-loose-0").is_some());
+        assert!(
+            cx.debug_bounds("sidebar-remote-session-0-loose-0")
+                .is_some()
+        );
         assert!(cx.debug_bounds("machine-workspace-0-0").is_some());
         assert!(cx.debug_bounds("machine-workspace-0-1").is_none());
     }
@@ -2591,7 +2594,10 @@ mod tests {
         .map(|row| cx.debug_bounds(row).expect(row).origin.y)
         .collect();
         assert!(rows.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(cx.debug_bounds("sidebar-remote-session-0-loose-1").is_none());
+        assert!(
+            cx.debug_bounds("sidebar-remote-session-0-loose-1")
+                .is_none()
+        );
         assert!(cx.debug_bounds("machine-workspace-0-0").is_none());
     }
 
