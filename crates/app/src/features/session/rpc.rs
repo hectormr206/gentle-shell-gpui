@@ -1213,6 +1213,9 @@ impl SessionView {
             }
         }
         self.transcript.running = snapshot["state"]["isStreaming"].as_bool() == Some(true);
+        if self.transcript.running {
+            self.activity.turn_end.cancel();
+        }
         self.refresh_models(cx);
         self.refresh_thinking_levels(cx);
         self.refresh_commands(cx);

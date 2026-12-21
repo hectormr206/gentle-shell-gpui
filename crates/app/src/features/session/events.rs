@@ -73,7 +73,51 @@ impl SessionView {
         self.sync_chrome(cx);
     }
 
+    /// After the grace, tell the turn ended if the agent and this tab's
+    /// background agents and jobs are all idle. With background work still
+    /// running the completion stays pending (see `TurnEndHold`).
+    fn wait_turn_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(gentle_core::alert_timing::FINISHED_GRACE)
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let released = this.activity.turn_end.release(
+                    Instant::now(),
+                    this.transcript.running,
+                    this.background_running(),
+                );
+                if released {
+                    crate::features::alerts::fire(
+                        gentle_core::notifications::Alert::TurnEnded,
+                        window.is_window_active(),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// This tab has background agents or jobs running.
+    fn background_running(&self) -> bool {
+        let tab = self.resources();
+        tab.agents_running + tab.jobs_running > 0
+    }
+
     fn handle(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {
+        self.handle_incoming(incoming, window, cx);
+        // The last background agent or job may just have ended.
+        if self.activity.turn_end.blocked()
+            && !self.transcript.running
+            && !self.background_running()
+            && self.activity.turn_end.background_idle(Instant::now())
+        {
+            self.wait_turn_end(window, cx);
+        }
+    }
+
+    fn handle_incoming(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {
         match incoming {
             Incoming::Event(event) => self.handle_event(&event, window, cx),
             Incoming::Ui(request) => self.handle_ui(request, window, cx),
@@ -129,7 +173,7 @@ impl SessionView {
             effects
         };
         match event["type"].as_str() {
-            Some("agent_start") => self.activity.turn_end.started(),
+            Some("agent_start") => self.activity.turn_end.cancel(),
             Some("queue_update") => {
                 self.activity.queue = gentle_core::message_queue::parse(event);
             }
@@ -252,23 +296,7 @@ impl SessionView {
                 // A wake-up turn may follow within moments: tell it ended only
                 // if the session is still idle after the grace.
                 self.activity.turn_end.settled(Instant::now());
-                cx.spawn_in(window, async move |this, cx| {
-                    cx.background_executor()
-                        .timer(gentle_core::alert_timing::FINISHED_GRACE)
-                        .await;
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        let tab = this.resources();
-                        let background = tab.agents_running + tab.jobs_running > 0;
-                        if this.activity.turn_end.release(Instant::now(), background) {
-                            crate::features::alerts::fire(
-                                gentle_core::notifications::Alert::TurnEnded,
-                                window.is_window_active(),
-                                cx,
-                            );
-                        }
-                    });
-                })
-                .detach();
+                self.wait_turn_end(window, cx);
             }
         }
         if effects.settled {
