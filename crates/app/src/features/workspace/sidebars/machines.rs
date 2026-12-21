@@ -282,12 +282,19 @@ impl Workspace {
                         .iter()
                         .filter_map(|session| session.status.as_ref().map(|status| status.tone)),
                 );
+                let plus = (connection == MachineState::Connected).then(|| {
+                    let among = group.sessions.iter().map(|s| s.id.clone()).collect();
+                    let id = format!("machine-folder-new-session-{ix}-{n}");
+                    let path = &group.folder.path;
+                    self.machine_plus(id, &saved.fingerprint, path, Some(among), cx)
+                });
                 guide = guide.child(self.remote_folder_row(
                     key,
                     &group.folder,
                     count,
                     folder_open,
                     tone,
+                    plus,
                     cx,
                 ));
                 if !folder_open {
@@ -549,10 +556,12 @@ impl Workspace {
     }
 
     /// A folder of another machine as a row: a chevron that opens or closes
-    /// its sessions, its name, and how many it holds. The row a workspace of
+    /// its sessions, its name, how many it holds, and while its machine is
+    /// connected the `+` of a workspace's row (`plus`). The row a workspace of
     /// this computer gets, without what only this computer's has (its badge,
-    /// its menu, the tabs to drop on it). Its tooltip says where the folder
+    /// its right-click menu, the tabs to drop on it). Its tooltip says where the folder
     /// is, which tells two of the same name apart.
+    #[allow(clippy::too_many_arguments)]
     fn remote_folder_row(
         &self,
         key: String,
@@ -560,6 +569,7 @@ impl Workspace {
         sessions: usize,
         open: bool,
         tone: Option<Tone>,
+        plus: Option<Stateful<Div>>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let tip: SharedString = folder.path.clone().into();
@@ -620,6 +630,7 @@ impl Workspace {
                     .text_color(ui::faint())
                     .child(sessions.to_string()),
             )
+            .children(plus)
     }
 
     /// One of this machine's detached sessions as a row.
