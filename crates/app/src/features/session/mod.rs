@@ -540,7 +540,7 @@ impl SessionView {
                     cx.stop_propagation();
                 }
             }),
-            // Another machine's session: its list says when a turn ends.
+            // A server's session: its list says when a turn ends.
             cx.observe_global_in::<crate::features::remote::Remote>(window, |this, window, cx| {
                 this.follow_listed_activity(window, cx)
             }),

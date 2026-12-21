@@ -399,7 +399,7 @@ pub(super) struct TurnActivity {
     pub(super) agents: Option<gentle_core::activity::Activity>,
     /// The turn-ended alert, held until the session has stayed idle.
     pub(super) turn_end: gentle_core::alert_timing::TurnEndHold,
-    /// The same of another machine's session, from what its server lists.
+    /// The same of a server's session, from what that server lists.
     pub(super) remote_turn: gentle_core::alert_timing::RemoteTurnEnd,
 }
 

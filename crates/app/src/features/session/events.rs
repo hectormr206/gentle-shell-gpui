@@ -11,7 +11,7 @@ use pi_rpc::{Incoming, UiAnswer, UiMethod, UiRequest};
 use serde_json::Value;
 
 use super::state::desktop;
-use super::state::{BackendStatus, Dialog, TurnActivity};
+use super::state::{BackendStatus, Dialog, Link, TurnActivity};
 use super::{SessionEvent, SessionView, view};
 use crate::features::browser::CanvasNotice;
 use crate::features::genui::{DiagramEvent, Surface, TemplatesEvent, TemplatesView};
@@ -99,34 +99,54 @@ impl SessionView {
         .detach();
     }
 
-    /// Follow what another machine lists its session as doing, for the
-    /// turn-ended alert (`RemoteTurnEnd`).
+    /// The server session this tab follows, as (machine, session): another
+    /// machine's, or the one this computer's server runs for it. None for an
+    /// agent the app runs itself (WSL, a container).
+    fn listed_session(&self) -> Option<(&str, &str)> {
+        if let Some(at) = &self.remote {
+            return Some((&at.machine, &at.session));
+        }
+        match (&self.served, &self.backend.status) {
+            (Some(served), BackendStatus::Ready(Link::Remote(_))) => {
+                Some((gentle_core::remote_machines::THIS_MACHINE, served))
+            }
+            _ => None,
+        }
+    }
+
+    /// The one rule for who tells this tab's turn ends: the list of the server
+    /// it follows, once that says what the session does; else the tab's own
+    /// events.
+    fn follows_listing(&self) -> bool {
+        self.listed_session().is_some() && self.activity.remote_turn.reports()
+    }
+
+    /// Follow what the server this tab follows lists its session as doing,
+    /// for the turn-ended alert (`RemoteTurnEnd`).
     pub(super) fn follow_listed_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(at), Some(remote)) = (&self.remote, crate::features::remote::get(cx)) else {
+        let (Some((on, session)), Some(remote)) =
+            (self.listed_session(), crate::features::remote::get(cx))
+        else {
             return;
         };
         let listing = remote
             .machines()
             .iter()
-            .find(|machine| machine.saved.fingerprint == at.machine)
-            .map_or(Some(Listing::Gone), |machine| {
-                machine.turn_listing(&at.session)
-            });
+            .find(|machine| machine.saved.fingerprint == on)
+            .map_or(Some(Listing::Gone), |machine| machine.turn_listing(session));
         let Some(listing) = listing else {
             return;
         };
         let armed = self.activity.remote_turn.observe(listing, Instant::now());
-        if self.activity.remote_turn.reports() {
-            // The list tells of this tab's turns, not its records.
-            self.activity.turn_end.cancel();
-        }
         if armed {
+            // The list tells of this end; the events' hold of it must not.
+            self.activity.turn_end.cancel();
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor()
                     .timer(gentle_core::alert_timing::FINISHED_GRACE)
                     .await;
                 let _ = this.update_in(cx, |this, window, cx| {
-                    if this.activity.remote_turn.release(Instant::now()) {
+                    if this.follows_listing() && this.activity.remote_turn.release(Instant::now()) {
                         crate::features::alerts::fire(
                             gentle_core::notifications::Alert::TurnEnded,
                             window.is_window_active(),
@@ -161,6 +181,8 @@ impl SessionView {
 
     fn handle(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {
         self.handle_incoming(incoming, window, cx);
+        // The list may have been read before this tab followed the session.
+        self.follow_listed_activity(window, cx);
         // Background work may have started or ended, the agent may run, or a
         // snapshot may have settled a reconnection.
         if self.activity.turn_end.pending()
@@ -352,9 +374,9 @@ impl SessionView {
             if event["aborted"] != true {
                 cx.emit(SessionEvent::Activity);
                 // A wake-up turn may follow within moments: tell it ended only
-                // if the session is still idle after the grace. A machine that
+                // if the session is still idle after the grace. A server that
                 // lists what its session does is followed there instead.
-                if !self.activity.remote_turn.reports() {
+                if !self.follows_listing() {
                     self.activity.turn_end.settled(Instant::now());
                     self.wait_turn_end(window, cx);
                 }
@@ -1968,5 +1990,120 @@ mod tests {
             route_desktop_widget(&changed, None),
             DesktopRoute::Review
         ));
+    }
+}
+
+/// Which of the two tells a tab's turn end: the list of the server it
+/// follows (this computer's here), or its own events.
+#[cfg(all(test, unix))]
+mod turn_path_tests {
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+    use pi_rpc::Incoming;
+    use pi_rpc::remote::relay::{Activity, SessionInfo};
+    use serde_json::{Value, json};
+
+    use super::SessionView;
+    use crate::features::session::state::{BackendStatus, Link};
+
+    /// A tab following this computer's server's session `s1`.
+    fn served_tab(cx: &mut TestAppContext) -> (Entity<SessionView>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            crate::features::remote::load(None, None, false, cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = SessionView::new(std::env::temp_dir(), None, window, cx, false);
+            view.backend.started = true;
+            view
+        });
+        view.update(cx, |view, _| {
+            view.served = Some("s1".into());
+            let (session, _) = pi_rpc::remote::RemoteSession::new("s1");
+            view.backend.status = BackendStatus::Ready(Link::Remote(session));
+        });
+        (view, cx)
+    }
+
+    /// This computer's server lists `s1` as doing `activity`.
+    fn list(activity: Option<Activity>, generation: u64, cx: &mut VisualTestContext) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let theirs = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (ours, _) = listener.accept().unwrap();
+        let stream = pi_rpc::remote::Stream::Tcp(ours);
+        let connection = pi_rpc::remote::Connection::plain(stream, "here".into()).unwrap();
+        // Kept open: the app may write to its server.
+        std::mem::forget(theirs);
+        let sessions = vec![SessionInfo {
+            activity,
+            generation: Some(generation),
+            ..SessionInfo::named("s1", "agent")
+        }];
+        cx.update(|_, cx| crate::features::remote::serve_this_machine(connection, sessions, cx));
+        cx.run_until_parked();
+    }
+
+    fn record(view: &Entity<SessionView>, event: Value, cx: &mut VisualTestContext) {
+        view.update_in(cx, |view, window, cx| {
+            view.handle(Incoming::Event(event), window, cx)
+        });
+    }
+
+    fn turn(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+        record(view, json!({"type": "agent_start"}), cx);
+        record(view, json!({"type": "agent_settled", "aborted": false}), cx);
+    }
+
+    /// (from the tab's events, from the list)
+    fn pending(view: &Entity<SessionView>, cx: &mut VisualTestContext) -> (bool, bool) {
+        view.read_with(cx, |view, _| view.turn_alerts_pending())
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_of_this_computers_server_is_told_from_its_list(cx: &mut TestAppContext) {
+        let (view, cx) = served_tab(cx);
+        list(Some(Activity::Working), 1, cx);
+        turn(&view, cx);
+        assert_eq!(pending(&view, cx), (false, false));
+        list(Some(Activity::Idle), 2, cx);
+        assert_eq!(pending(&view, cx), (false, true));
+    }
+
+    #[gpui_kit::test]
+    fn a_server_that_lists_no_activity_leaves_it_to_the_events(cx: &mut TestAppContext) {
+        let (view, cx) = served_tab(cx);
+        list(None, 1, cx);
+        turn(&view, cx);
+        assert_eq!(pending(&view, cx), (true, false));
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_that_follows_no_server_session_is_told_from_its_events(cx: &mut TestAppContext) {
+        let (view, cx) = served_tab(cx);
+        list(Some(Activity::Working), 1, cx);
+        // Its backend is now one the app runs itself (a container), though it
+        // once had a session on the server.
+        view.update(cx, |view, cx| {
+            view.backend.status = BackendStatus::Exited(None);
+            cx.notify();
+        });
+        turn(&view, cx);
+        list(Some(Activity::Idle), 2, cx);
+        assert_eq!(pending(&view, cx), (true, false));
+    }
+
+    #[gpui_kit::test]
+    fn a_list_that_comes_after_the_end_takes_over_only_with_an_end_of_its_own(
+        cx: &mut TestAppContext,
+    ) {
+        // Listed idle only afterwards: the events still tell it.
+        let (view, cx) = served_tab(cx);
+        turn(&view, cx);
+        list(Some(Activity::Idle), 2, cx);
+        assert_eq!(pending(&view, cx), (true, false));
+        // The list lags behind: its own end replaces the events' one.
+        list(Some(Activity::Working), 3, cx);
+        list(Some(Activity::Idle), 4, cx);
+        assert_eq!(pending(&view, cx), (false, true));
     }
 }

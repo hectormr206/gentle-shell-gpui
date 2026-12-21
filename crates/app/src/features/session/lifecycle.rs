@@ -487,6 +487,8 @@ impl SessionView {
         self.activity.job_commands.clear();
         self.activity.phase = None;
         self.activity.turn_end.cancel();
+        // What the server listed was of the backend that is gone.
+        self.activity.remote_turn = Default::default();
         self.todo.apply(Vec::new());
         self.session_name = None;
         self.title = None;
