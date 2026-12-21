@@ -288,8 +288,9 @@ pub enum Change {
 }
 
 /// The sessions' states in a `machines` list: (machine, session) → (state,
-/// title, machine name, since). `since` is when the session's activity last
-/// changed; the hub may hand over only the latest of several states.
+/// title, machine name, generation). The generation counts the changes of the
+/// session's activity: the hub may hand over only the latest of several
+/// states, and `since` also moves with activity that is not a change.
 pub type States = std::collections::HashMap<(String, String), (String, String, String, u64)>;
 
 pub fn states(machines: &Value) -> States {
@@ -325,7 +326,7 @@ pub fn states(machines: &Value) -> States {
                     state.to_string(),
                     title,
                     name.to_string(),
-                    session["since"].as_u64().unwrap_or_default(),
+                    session["generation"].as_u64().unwrap_or_default(),
                 ),
             );
         }
@@ -361,7 +362,7 @@ pub fn changes(before: &States, after: &States) -> Vec<((String, String), Change
 pub const FINISHED_GRACE: Duration = Duration::from_secs(10);
 
 /// "Finished" changes waiting out [`FINISHED_GRACE`]: when each is due, and
-/// the `since` of the idle state that armed it.
+/// the generation of the idle state that armed it.
 #[derive(Default)]
 pub struct Held(std::collections::HashMap<(String, String), (Instant, u64)>);
 
@@ -379,20 +380,23 @@ impl Held {
         let mut out = Vec::new();
         for (key, change) in found {
             if change == Change::Finished {
-                let since = after.get(&key).map_or(0, |state| state.3);
-                self.0.entry(key).or_insert((now + FINISHED_GRACE, since));
+                let generation = after.get(&key).map_or(0, |state| state.3);
+                self.0
+                    .entry(key)
+                    .or_insert((now + FINISHED_GRACE, generation));
             } else {
                 self.0.remove(&key);
                 out.push((key, change));
             }
         }
         self.0.retain(|key, (due, armed)| {
-            let Some((state, .., since)) = after.get(key) else {
+            let Some((state, .., generation)) = after.get(key) else {
                 return false;
             };
-            // Idle again with newer activity: it worked in between unseen.
-            if state == "idle" && since != armed {
-                (*due, *armed) = (now + FINISHED_GRACE, *since);
+            // Idle again after more changes than it was armed at: it worked in
+            // between, unseen.
+            if state == "idle" && generation != armed {
+                (*due, *armed) = (now + FINISHED_GRACE, *generation);
             }
             if state == "idle" && *due <= now {
                 out.push((key.clone(), Change::Finished));
@@ -702,27 +706,35 @@ mod tests {
     #[test]
     fn a_finished_session_that_worked_unseen_waits_its_grace_again() {
         let key = ("mac".to_string(), "s1".to_string());
-        let at = |state, since| {
+        // Its state, how many times it changed state, and its `since`.
+        let at = |state, generation: u64, since: u64| {
             let mut list = machines(state);
+            list[0]["sessions"][0]["generation"] = json!(generation);
             list[0]["sessions"][0]["since"] = json!(since);
             states(&list)
         };
         let t = Instant::now();
         let secs = Duration::from_secs;
         let mut held = Held::default();
-        let after = at("idle", 100);
+        let after = at("idle", 2, 100);
         assert_eq!(
-            held.settle(changes(&at("working", 50), &after), &after, t),
+            held.settle(changes(&at("working", 1, 50), &after), &after, t),
             vec![]
         );
-        // The hub handed over idle again, its working interval never seen:
-        // the old deadline no longer counts.
-        let after = at("idle", 200);
+        // Idle-only activity moves `since`, not the generation: the deadline
+        // stands.
+        let after = at("idle", 2, 7_000);
         assert_eq!(held.settle(vec![], &after, t + secs(6)), vec![]);
+        assert_eq!(held.next_due(), Some(t + FINISHED_GRACE));
+        // The hub handed over idle again, its working interval never seen
+        // (two changes in the same millisecond): the old deadline no longer
+        // counts.
+        let after = at("idle", 4, 7_000);
+        assert_eq!(held.settle(vec![], &after, t + secs(8)), vec![]);
         assert_eq!(held.settle(vec![], &after, t + secs(10)), vec![]);
-        assert_eq!(held.next_due(), Some(t + secs(6) + FINISHED_GRACE));
+        assert_eq!(held.next_due(), Some(t + secs(8) + FINISHED_GRACE));
         assert_eq!(
-            held.settle(vec![], &after, t + secs(16)),
+            held.settle(vec![], &after, t + secs(18)),
             vec![(key, Change::Finished)]
         );
     }

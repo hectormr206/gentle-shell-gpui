@@ -124,6 +124,9 @@ struct Seen {
     os: Option<String>,
     /// Its sessions as it last listed them, those closed with undo left out.
     sessions: Vec<SessionInfo>,
+    /// How many times each listed session's activity changed since the hub
+    /// first saw it: lists arrive one by one, the phone feed's signal may not.
+    generations: std::collections::HashMap<String, u64>,
 }
 
 impl Seen {
@@ -133,6 +136,7 @@ impl Seen {
             last_seen: None,
             os: None,
             sessions: Vec::new(),
+            generations: std::collections::HashMap::new(),
         }
     }
 
@@ -145,7 +149,23 @@ impl Seen {
     }
 
     fn listed(&mut self, sessions: Vec<SessionInfo>) {
-        self.sessions = sessions.into_iter().filter(|s| !s.closed).collect();
+        let sessions: Vec<SessionInfo> = sessions.into_iter().filter(|s| !s.closed).collect();
+        let activity = |s: &SessionInfo| s.activity.unwrap_or(Activity::Idle);
+        let mut generations = std::collections::HashMap::new();
+        for session in &sessions {
+            let mut count = self.generations.get(&session.id).copied().unwrap_or(0);
+            if self
+                .sessions
+                .iter()
+                .find(|old| old.id == session.id)
+                .is_some_and(|old| activity(old) != activity(session))
+            {
+                count += 1;
+            }
+            generations.insert(session.id.clone(), count);
+        }
+        self.generations = generations;
+        self.sessions = sessions;
     }
 
     /// Its connection is gone, or reaching it failed: what it said last
@@ -175,6 +195,7 @@ impl Seen {
                     "cwd": session.cwd,
                     "state": state.as_str(),
                     "since": session.since,
+                    "generation": self.generations.get(&session.id).copied().unwrap_or(0),
                     "error": session.error,
                     "restored": session.restored,
                 });
@@ -1336,6 +1357,32 @@ mod tests {
         assert_eq!(named(Some("bee"), unasked), "bee");
         assert_eq!(named(None, || Some("gentleman".into())), "gentleman");
         assert_eq!(named(None, || None), "This machine");
+    }
+
+    #[test]
+    fn a_session_counts_the_times_its_activity_changed() {
+        let generation =
+            |seen: &Seen| seen.to_json("x", "x", false)["sessions"][0]["generation"].clone();
+        let mut seen = Seen::new();
+        seen.connected(1, None);
+        seen.listed(vec![session("a", Activity::Working)]);
+        assert_eq!(generation(&seen), 0);
+        // The list says it again, or only `since` moved: not a change.
+        seen.listed(vec![SessionInfo {
+            since: Some(900),
+            ..session("a", Activity::Working)
+        }]);
+        assert_eq!(generation(&seen), 0);
+        seen.listed(vec![session("a", Activity::Idle)]);
+        assert_eq!(generation(&seen), 1);
+        seen.listed(vec![SessionInfo {
+            since: Some(9_000),
+            ..session("a", Activity::Idle)
+        }]);
+        assert_eq!(generation(&seen), 1);
+        seen.listed(vec![session("a", Activity::Working)]);
+        seen.listed(vec![session("a", Activity::Idle)]);
+        assert_eq!(generation(&seen), 3);
     }
 
     #[test]
