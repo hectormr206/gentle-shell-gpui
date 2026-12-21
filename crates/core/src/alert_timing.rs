@@ -5,6 +5,7 @@
 use std::time::{Duration, Instant};
 
 use crate::notifications::Alert;
+use crate::remote_machines::Activity;
 
 /// `NOTIFICATION_TTL_MS`: an occurrence older than this never plays.
 const TTL: Duration = Duration::from_millis(2000);
@@ -21,15 +22,11 @@ pub struct Busy {
     pub running: bool,
     /// Background agents or jobs of the tab run.
     pub background: bool,
-    /// The connection to the session is being restored: what runs is unknown
-    /// until its snapshot.
-    pub reconnecting: bool,
 }
 
 /// A turn-ended alert waiting out [`FINISHED_GRACE`]. Pure: callers pass the
-/// clock reading. The completion stays pending while the main agent runs,
-/// background agents or jobs run, or the connection is being restored; the
-/// grace starts again when none of them is left.
+/// clock reading. The completion stays pending while background agents or jobs
+/// run; the grace starts again when none is left.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TurnEndHold {
     /// A turn ended and its alert has not been told or dropped.
@@ -58,7 +55,7 @@ impl TurnEndHold {
     }
 
     /// What runs now, seen at any time while an alert is pending. The main
-    /// agent running drops it; background work or a reconnection blocks it;
+    /// agent running drops it; background work blocks it;
     /// once nothing blocks a blocked one, the grace starts again: `true` then,
     /// and the caller waits for it.
     pub fn observe(&mut self, now: Instant, busy: Busy) -> bool {
@@ -67,7 +64,7 @@ impl TurnEndHold {
         }
         if busy.running {
             self.cancel();
-        } else if busy.background || busy.reconnecting {
+        } else if busy.background {
             self.due = None;
         } else if self.due.is_none() {
             self.due = Some(now + FINISHED_GRACE);
@@ -87,6 +84,121 @@ impl TurnEndHold {
             self.cancel();
         }
         told
+    }
+}
+
+/// What another machine's list says of the session a tab follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listing {
+    /// The machine isn't connected, or its list isn't in since it connected.
+    Offline,
+    /// Not listed, closed or asleep: there is no turn to tell of.
+    Gone,
+    /// Listed as doing `activity`; `generation` is new each time that changes
+    /// (none from an older server).
+    Session {
+        activity: Activity,
+        generation: Option<u64>,
+    },
+}
+
+/// A turn-ended alert of another machine's session, from what its server
+/// lists: it went from working to idle and stayed there [`FINISHED_GRACE`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RemoteTurnEnd {
+    /// The server has listed what the session does.
+    reports: bool,
+    /// What it was last listed as, and the list's number for it.
+    last: Option<(Activity, Option<u64>)>,
+    /// The connection dropped since then.
+    offline: bool,
+    /// A turn's end is waiting to be told, or a turn ran when the connection
+    /// dropped.
+    pending: bool,
+    due: Option<Instant>,
+    /// The person stopped the running turn: its end isn't told.
+    aborted: bool,
+}
+
+impl RemoteTurnEnd {
+    /// Whether the server lists what the session does, so this tells of its
+    /// turns.
+    pub fn reports(&self) -> bool {
+        self.reports
+    }
+
+    pub fn pending(&self) -> bool {
+        self.pending
+    }
+
+    /// The turn was stopped by the person. Its end may be listed already, or
+    /// only after.
+    pub fn abort(&mut self) {
+        self.pending = false;
+        self.due = None;
+        self.aborted = matches!(self.last, Some((Activity::Working, _)));
+    }
+
+    /// What the list says at `now`. `true` when a grace started: the caller
+    /// waits for it and asks [`RemoteTurnEnd::release`].
+    pub fn observe(&mut self, listing: Listing, now: Instant) -> bool {
+        let (activity, generation) = match listing {
+            Listing::Offline => {
+                self.offline = true;
+                self.pending |= matches!(self.last, Some((Activity::Working, _)));
+                self.due = None;
+                return false;
+            }
+            Listing::Gone => {
+                *self = Self {
+                    reports: self.reports,
+                    ..Self::default()
+                };
+                return false;
+            }
+            Listing::Session {
+                activity,
+                generation,
+            } => (activity, generation),
+        };
+        self.reports = true;
+        let was = self.last.replace((activity, generation));
+        let offline = std::mem::take(&mut self.offline);
+        if activity != Activity::Idle {
+            self.pending = false;
+            self.due = None;
+            return false;
+        }
+        let Some((was, before)) = was else {
+            return false;
+        };
+        if std::mem::take(&mut self.aborted) {
+            self.pending = false;
+            self.due = None;
+            return false;
+        }
+        // A new number for an idle session: it did something in between.
+        let changed = generation
+            .zip(before)
+            .is_some_and(|(now, then)| now != then);
+        let ended = was == Activity::Working
+            || offline && self.pending
+            || changed && (offline || was == Activity::Idle);
+        if ended {
+            self.pending = true;
+            self.due = Some(now + FINISHED_GRACE);
+        }
+        ended
+    }
+
+    /// `true` exactly once, when the grace of an end has passed.
+    pub fn release(&mut self, now: Instant) -> bool {
+        if self.due.is_none_or(|due| now < due) {
+            return false;
+        }
+        self.due = None;
+        self.pending = false;
+        true
     }
 }
 
@@ -178,7 +290,6 @@ mod tests {
     const FREE: Busy = Busy {
         running: false,
         background: false,
-        reconnecting: false,
     };
     const BACKGROUND: Busy = Busy {
         background: true,
@@ -260,13 +371,9 @@ mod tests {
     }
 
     #[test]
-    fn a_backend_exit_or_reconnection_never_tells_a_stale_end() {
+    fn a_backend_exit_never_tells_a_stale_end() {
         let t = Instant::now();
         let end = t + FINISHED_GRACE;
-        let reconnecting = Busy {
-            reconnecting: true,
-            ..FREE
-        };
         // An exit cancels, a blocked completion included: it cannot re-arm.
         let mut hold = TurnEndHold::default();
         hold.settled(t);
@@ -274,32 +381,178 @@ mod tests {
         hold.cancel();
         assert!(!hold.observe(end, FREE));
         assert!(!hold.release(end + FINISHED_GRACE, FREE));
-        // While reconnecting nothing is told, even past the deadline.
-        hold.settled(t);
-        assert!(!hold.release(end, reconnecting));
-        assert!(!hold.release(end + 100 * SEC, reconnecting));
-        // The snapshot says idle: a fresh grace, then one alert.
-        let seen = end + 100 * SEC;
-        assert!(hold.observe(seen, FREE));
-        assert!(!hold.release(seen + FINISHED_GRACE - Duration::from_millis(1), FREE));
-        assert!(hold.release(seen + FINISHED_GRACE, FREE));
-        // The snapshot says running, or background work: none now, none ever
-        // for the running one.
-        hold.settled(t);
-        hold.observe(t + SEC, reconnecting);
-        hold.observe(
-            seen,
-            Busy {
-                running: true,
-                ..FREE
-            },
+    }
+
+    fn listed(activity: Activity, generation: u64) -> Listing {
+        Listing::Session {
+            activity,
+            generation: Some(generation),
+        }
+    }
+
+    fn old(activity: Activity) -> Listing {
+        Listing::Session {
+            activity,
+            generation: None,
+        }
+    }
+
+    /// How many alerts a run of listings tells: each step is seen at its
+    /// second, and every grace that ran out before the next one is asked.
+    fn told(hold: &mut RemoteTurnEnd, steps: &[(u64, Listing)]) -> Vec<u64> {
+        let t = Instant::now();
+        let mut told = Vec::new();
+        let mut steps = steps.iter().peekable();
+        for second in 0..200 {
+            if let Some((_, listing)) = steps.next_if(|(at, _)| *at == second) {
+                hold.observe(*listing, t + SEC * second as u32);
+            }
+            if hold.release(t + SEC * second as u32) {
+                told.push(second);
+            }
+        }
+        told
+    }
+
+    fn run(steps: &[(u64, Listing)]) -> Vec<u64> {
+        told(&mut RemoteTurnEnd::default(), steps)
+    }
+
+    use Activity::{Error, Idle, Waiting, Working};
+
+    #[test]
+    fn a_listed_turn_end_is_told_after_the_grace() {
+        assert_eq!(run(&[(0, listed(Working, 1)), (5, listed(Idle, 2))]), [15]);
+        // Said again, it is still one end.
+        assert_eq!(
+            run(&[
+                (0, listed(Working, 1)),
+                (5, listed(Idle, 2)),
+                (9, listed(Idle, 2))
+            ]),
+            [15]
         );
-        assert!(!hold.observe(seen + SEC, FREE));
-        assert!(!hold.release(seen + 2 * FINISHED_GRACE, FREE));
-        hold.settled(t);
-        hold.observe(t + SEC, reconnecting);
-        assert!(!hold.observe(seen, BACKGROUND));
-        assert!(hold.pending());
+        // An older server lists no generation.
+        assert_eq!(run(&[(0, old(Working)), (5, old(Idle))]), [15]);
+        // Idle the first time it is seen: nothing ended.
+        assert_eq!(run(&[(0, listed(Idle, 2))]), [0u64; 0]);
+    }
+
+    #[test]
+    fn anything_but_idle_within_the_grace_cancels_it() {
+        for next in [
+            listed(Working, 3),
+            listed(Waiting, 3),
+            listed(Error, 3),
+            Listing::Gone,
+        ] {
+            assert_eq!(
+                run(&[(0, listed(Working, 1)), (5, listed(Idle, 2)), (9, next)]),
+                [0u64; 0],
+                "{next:?}"
+            );
+        }
+        // Idle after a question or an error is not a turn's end.
+        assert_eq!(
+            run(&[(0, listed(Waiting, 1)), (5, listed(Idle, 2))]),
+            [0u64; 0]
+        );
+        assert_eq!(
+            run(&[(0, listed(Error, 1)), (5, listed(Idle, 2))]),
+            [0u64; 0]
+        );
+        // Working between two idles the client was handed as one.
+        assert_eq!(run(&[(0, listed(Idle, 1)), (5, listed(Idle, 3))]), [15]);
+    }
+
+    #[test]
+    fn a_stopped_turn_is_not_told() {
+        let t = Instant::now();
+        // The record that says so arrives before the list does, or after.
+        let mut hold = RemoteTurnEnd::default();
+        hold.observe(listed(Working, 1), t);
+        hold.abort();
+        assert!(!hold.observe(listed(Idle, 2), t));
+        assert!(!hold.release(t + FINISHED_GRACE));
+        hold.observe(listed(Working, 3), t);
+        assert!(hold.observe(listed(Idle, 4), t), "the next turn is told");
+        hold.abort();
+        assert!(!hold.release(t + FINISHED_GRACE));
+        hold.observe(listed(Working, 5), t);
+        assert!(hold.observe(listed(Idle, 6), t), "the next turn is told");
+    }
+
+    #[test]
+    fn across_a_disconnection_the_list_after_it_decides() {
+        let off = Listing::Offline;
+        // It ran when the connection dropped and is idle now: told after a
+        // fresh grace; still running: nothing, until it ends.
+        assert_eq!(
+            run(&[(0, listed(Working, 1)), (2, off), (50, listed(Idle, 2))]),
+            [60]
+        );
+        assert_eq!(
+            run(&[(0, listed(Working, 1)), (2, off), (50, listed(Working, 3))]),
+            [0u64; 0]
+        );
+        assert_eq!(
+            run(&[
+                (0, listed(Working, 1)),
+                (2, off),
+                (50, listed(Working, 1)),
+                (60, listed(Idle, 2))
+            ]),
+            [70]
+        );
+        // An end already waiting is told after the list comes back, not while
+        // the connection is down.
+        assert_eq!(
+            run(&[
+                (0, listed(Working, 1)),
+                (1, listed(Idle, 2)),
+                (3, off),
+                (50, listed(Idle, 2))
+            ]),
+            [60]
+        );
+        // Idle before and after: a new number means a turn ran meanwhile.
+        assert_eq!(
+            run(&[(0, listed(Idle, 1)), (2, off), (50, listed(Idle, 3))]),
+            [60]
+        );
+        assert_eq!(
+            run(&[(0, listed(Waiting, 1)), (2, off), (50, listed(Idle, 3))]),
+            [60]
+        );
+        assert_eq!(
+            run(&[(0, listed(Idle, 1)), (2, off), (50, listed(Idle, 1))]),
+            [0u64; 0]
+        );
+        // Without the number, that case is missed.
+        assert_eq!(run(&[(0, old(Idle)), (2, off), (50, old(Idle))]), [0u64; 0]);
+        // Gone when it came back.
+        assert_eq!(
+            run(&[(0, listed(Working, 1)), (2, off), (50, Listing::Gone)]),
+            [0u64; 0]
+        );
+    }
+
+    /// Switching the host session's conversation (`/resume`) changes nothing
+    /// the list identifies it by: the next turn across a drop is told once.
+    #[test]
+    fn a_turn_after_another_conversation_was_resumed_is_told_once() {
+        assert_eq!(
+            run(&[
+                (0, listed(Working, 1)),
+                (1, listed(Idle, 2)),
+                (20, listed(Idle, 2)),
+                (30, listed(Working, 3)),
+                (32, Listing::Offline),
+                (50, listed(Idle, 4)),
+                (80, listed(Idle, 4)),
+            ]),
+            [11, 60]
+        );
     }
 
     #[test]

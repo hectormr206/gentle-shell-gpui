@@ -17,6 +17,7 @@ use crate::features::browser::CanvasNotice;
 use crate::features::genui::{DiagramEvent, Surface, TemplatesEvent, TemplatesView};
 use crate::features::git;
 use crate::shared::language;
+use gentle_core::alert_timing::Listing;
 use gentle_core::tools;
 use gentle_core::transcript::{self, NoticeLevel};
 use gentle_core::web;
@@ -98,20 +99,68 @@ impl SessionView {
         .detach();
     }
 
+    /// Follow what another machine lists its session as doing, for the
+    /// turn-ended alert (`RemoteTurnEnd`).
+    pub(super) fn follow_listed_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(at), Some(remote)) = (&self.remote, crate::features::remote::get(cx)) else {
+            return;
+        };
+        let listing = remote
+            .machines()
+            .iter()
+            .find(|machine| machine.saved.fingerprint == at.machine)
+            .map_or(Some(Listing::Gone), |machine| {
+                machine.turn_listing(&at.session)
+            });
+        let Some(listing) = listing else {
+            return;
+        };
+        let armed = self.activity.remote_turn.observe(listing, Instant::now());
+        if self.activity.remote_turn.reports() {
+            // The list tells of this tab's turns, not its records.
+            self.activity.turn_end.cancel();
+        }
+        if armed {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(gentle_core::alert_timing::FINISHED_GRACE)
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.activity.remote_turn.release(Instant::now()) {
+                        crate::features::alerts::fire(
+                            gentle_core::notifications::Alert::TurnEnded,
+                            window.is_window_active(),
+                            cx,
+                        );
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Whether a turn-ended alert waits: from this tab's own records, and
+    /// from what its machine lists.
+    #[cfg(test)]
+    pub(crate) fn turn_alerts_pending(&self) -> (bool, bool) {
+        (
+            self.activity.turn_end.pending(),
+            self.activity.remote_turn.pending(),
+        )
+    }
+
     /// What keeps this tab's turn end from being told.
     fn turn_busy(&self) -> gentle_core::alert_timing::Busy {
         let tab = self.resources();
         gentle_core::alert_timing::Busy {
             running: self.transcript.running,
             background: tab.agents_running + tab.jobs_running > 0,
-            reconnecting: self.reconnecting,
         }
     }
 
     fn handle(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {
         self.handle_incoming(incoming, window, cx);
-        // Background work may have started or ended, the agent may run, or a
-        // snapshot may have settled a reconnection.
+        // Background work may have started or ended, or the agent may run.
         if self.activity.turn_end.pending()
             && self
                 .activity
@@ -301,9 +350,14 @@ impl SessionView {
             if event["aborted"] != true {
                 cx.emit(SessionEvent::Activity);
                 // A wake-up turn may follow within moments: tell it ended only
-                // if the session is still idle after the grace.
-                self.activity.turn_end.settled(Instant::now());
-                self.wait_turn_end(window, cx);
+                // if the session is still idle after the grace. A machine that
+                // lists what its session does is followed there instead.
+                if !self.activity.remote_turn.reports() {
+                    self.activity.turn_end.settled(Instant::now());
+                    self.wait_turn_end(window, cx);
+                }
+            } else {
+                self.activity.remote_turn.abort();
             }
         }
         if effects.settled {

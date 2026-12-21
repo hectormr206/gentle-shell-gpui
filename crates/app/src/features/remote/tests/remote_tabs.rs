@@ -547,3 +547,125 @@ fn a_reconnect_still_attaches_when_the_peer_never_answers_list(cx: &mut TestAppC
     });
     assert_eq!(server.seen("attach", cx), vec![wire::paged_attach(SESSION)]);
 }
+
+/// The other machine's [`SESSION`], listed as doing `activity`.
+fn doing(activity: Option<wire::Activity>, generation: u64) -> SessionInfo {
+    SessionInfo {
+        activity,
+        generation: Some(generation),
+        ..SessionInfo::named(SESSION, "agent")
+    }
+}
+
+/// The server lists `info`, and the app has read it.
+fn list(server: &Server, info: SessionInfo, cx: &mut VisualTestContext) {
+    let title = format!("agent {}", info.generation.unwrap_or(0));
+    server.send(wire::sessions(&[SessionInfo {
+        title: title.clone(),
+        ..info
+    }]));
+    until(cx, "the list", |cx| {
+        listed(cx) == [(SESSION.to_string(), title.clone())]
+    });
+    cx.run_until_parked();
+}
+
+/// The server sends `event` and then a name, and the tab has taken both.
+fn heard(server: &Server, tab: &Entity<SessionView>, event: Value, cx: &mut VisualTestContext) {
+    let name = format!("after {event}");
+    server.send(wire::event(SESSION, event));
+    server.send(renamed(&name));
+    until(cx, "the event", |cx| {
+        named(tab, cx).as_deref() == Some(name.as_str())
+    });
+}
+
+fn pending(tab: &Entity<SessionView>, cx: &mut VisualTestContext) -> (bool, bool) {
+    tab.read_with(cx, |tab, _| tab.turn_alerts_pending())
+}
+
+fn followed<'a>(
+    scratch: &Scratch,
+    first: SessionInfo,
+    cx: &'a mut TestAppContext,
+) -> (
+    Other,
+    Server,
+    Entity<SessionView>,
+    &'a mut VisualTestContext,
+) {
+    let (machine, other, server, cx) = paired(scratch, vec![first], cx);
+    let tab = remote_tab(scratch, &machine, cx);
+    until(cx, "the snapshot", |cx| {
+        named(&tab, cx).as_deref() == Some("hello")
+    });
+    (other, server, tab, cx)
+}
+
+#[gpui_kit::test]
+fn a_remote_tabs_turn_end_follows_what_its_machine_lists(cx: &mut TestAppContext) {
+    use wire::Activity::{Idle, Working};
+    let scratch = Scratch::new("tabs-turn");
+    let (_other, server, tab, cx) = followed(&scratch, doing(Some(Idle), 1), cx);
+    list(&server, doing(Some(Working), 2), cx);
+    // The listed activity tells, not the tab's records.
+    heard(&server, &tab, json!({"type": "agent_start"}), cx);
+    heard(
+        &server,
+        &tab,
+        json!({"type": "agent_settled", "aborted": false}),
+        cx,
+    );
+    assert_eq!(pending(&tab, cx), (false, false));
+    list(&server, doing(Some(Idle), 3), cx);
+    assert_eq!(pending(&tab, cx), (false, true));
+    list(&server, doing(Some(Working), 4), cx);
+    assert_eq!(pending(&tab, cx), (false, false));
+    // A stopped turn is not told.
+    heard(&server, &tab, json!({"type": "agent_start"}), cx);
+    heard(
+        &server,
+        &tab,
+        json!({"type": "agent_settled", "aborted": true}),
+        cx,
+    );
+    list(&server, doing(Some(Idle), 5), cx);
+    assert_eq!(pending(&tab, cx), (false, false));
+}
+
+#[gpui_kit::test]
+fn a_machine_that_lists_no_activity_leaves_the_turn_end_to_the_tab(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("tabs-turn-old");
+    let (_other, server, tab, cx) = followed(&scratch, session(SESSION, "agent"), cx);
+    heard(&server, &tab, json!({"type": "agent_start"}), cx);
+    heard(
+        &server,
+        &tab,
+        json!({"type": "agent_settled", "aborted": false}),
+        cx,
+    );
+    assert_eq!(pending(&tab, cx), (true, false));
+}
+
+/// A turn that runs while the connection is down is decided by the list the
+/// machine sends once it is back.
+#[gpui_kit::test]
+fn a_turn_that_ran_while_disconnected_waits_to_be_told_at_the_relist(cx: &mut TestAppContext) {
+    use wire::Activity::Idle;
+    let scratch = Scratch::new("tabs-turn-off");
+    let (machine, mut other, server, cx) = paired(&scratch, vec![doing(Some(Idle), 1)], cx);
+    let tab = remote_tab(&scratch, &machine, cx);
+    until(cx, "the snapshot", |cx| {
+        named(&tab, cx).as_deref() == Some("hello")
+    });
+    other.stop();
+    server.connection.finish();
+    until(cx, "reconnecting", |cx| {
+        tab.read_with(cx, |tab, _| tab.reconnecting())
+    });
+    assert_eq!(pending(&tab, cx), (false, false));
+
+    other.listen();
+    let _server = Server::serve(other.admitted(cx), vec![doing(Some(Idle), 3)]);
+    until(cx, "the relist", |cx| pending(&tab, cx) == (false, true));
+}
