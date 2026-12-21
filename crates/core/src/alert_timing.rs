@@ -120,7 +120,8 @@ pub struct RemoteTurnEnd {
     /// dropped.
     pending: bool,
     due: Option<Instant>,
-    /// The person stopped the running turn: its end isn't told.
+    /// The person stopped a turn whose end isn't listed yet: that end isn't
+    /// told.
     aborted: bool,
 }
 
@@ -138,9 +139,11 @@ impl RemoteTurnEnd {
     /// The turn was stopped by the person. Its end may be listed already, or
     /// only after.
     pub fn abort(&mut self) {
+        // An end already waiting is the stopped turn's. Otherwise its end is
+        // still to be listed, maybe not even its start.
+        self.aborted = !self.pending;
         self.pending = false;
         self.due = None;
-        self.aborted = matches!(self.last, Some((Activity::Working, _)));
     }
 
     /// What the list says at `now`. `true` when a grace started: the caller
@@ -169,6 +172,8 @@ impl RemoteTurnEnd {
         let was = self.last.replace((activity, generation));
         let offline = std::mem::take(&mut self.offline);
         if activity != Activity::Idle {
+            // A turn that ended in an error has no idle end to come.
+            self.aborted &= activity != Activity::Error;
             self.pending = false;
             self.due = None;
             return false;
@@ -176,15 +181,17 @@ impl RemoteTurnEnd {
         let Some((was, before)) = was else {
             return false;
         };
-        if std::mem::take(&mut self.aborted) {
-            self.pending = false;
-            self.due = None;
-            return false;
-        }
         // A new number for an idle session: it did something in between.
         let changed = generation
             .zip(before)
             .is_some_and(|(now, then)| now != then);
+        // The first end listed after a stop is the stopped turn's.
+        if self.aborted && (was != Activity::Idle || changed) {
+            self.aborted = false;
+            self.pending = false;
+            self.due = None;
+            return false;
+        }
         let ended = was == Activity::Working
             || offline && self.pending
             || changed && (offline || was == Activity::Idle);
@@ -515,6 +522,40 @@ mod tests {
         assert!(!hold.release(t + FINISHED_GRACE));
         hold.observe(listed(Working, 5), t);
         assert!(hold.observe(listed(Idle, 6), t), "the next turn is told");
+    }
+
+    #[test]
+    fn a_stop_heard_before_the_list_shows_the_turn_working_is_not_told() {
+        let t = Instant::now();
+        let mut hold = RemoteTurnEnd::default();
+        hold.observe(listed(Idle, 1), t);
+        hold.abort();
+        // The idle listing said again, then the stopped turn's own listings.
+        assert!(!hold.observe(listed(Idle, 1), t));
+        assert!(!hold.observe(listed(Working, 2), t));
+        assert!(!hold.observe(listed(Idle, 3), t));
+        hold.observe(listed(Working, 4), t);
+        assert!(hold.observe(listed(Idle, 5), t), "the next turn is told");
+        // Its working state never seen: the new number is the stopped turn.
+        let mut hold = RemoteTurnEnd::default();
+        hold.observe(listed(Idle, 1), t);
+        hold.abort();
+        assert!(!hold.observe(listed(Idle, 3), t));
+        hold.observe(listed(Working, 4), t);
+        assert!(hold.observe(listed(Idle, 5), t), "the next turn is told");
+        // It ended with a question: its idle is the stopped turn's. With an
+        // error there is no idle end: the next turn, started from it, is told.
+        for (state, idle) in [(Waiting, true), (Error, false)] {
+            let mut hold = RemoteTurnEnd::default();
+            hold.observe(listed(Working, 1), t);
+            hold.abort();
+            hold.observe(listed(state, 2), t);
+            if idle {
+                assert!(!hold.observe(listed(Idle, 3), t));
+            }
+            hold.observe(listed(Working, 4), t);
+            assert!(hold.observe(listed(Idle, 5), t), "after {state:?}");
+        }
     }
 
     #[test]
