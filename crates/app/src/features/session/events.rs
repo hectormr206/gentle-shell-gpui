@@ -155,12 +155,14 @@ impl SessionView {
         gentle_core::alert_timing::Busy {
             running: self.transcript.running,
             background: tab.agents_running + tab.jobs_running > 0,
+            reconnecting: self.reconnecting,
         }
     }
 
     fn handle(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {
         self.handle_incoming(incoming, window, cx);
-        // Background work may have started or ended, or the agent may run.
+        // Background work may have started or ended, the agent may run, or a
+        // snapshot may have settled a reconnection.
         if self.activity.turn_end.pending()
             && self
                 .activity

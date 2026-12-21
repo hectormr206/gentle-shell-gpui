@@ -22,11 +22,15 @@ pub struct Busy {
     pub running: bool,
     /// Background agents or jobs of the tab run.
     pub background: bool,
+    /// The connection to the session is being restored: what runs is unknown
+    /// until its snapshot.
+    pub reconnecting: bool,
 }
 
 /// A turn-ended alert waiting out [`FINISHED_GRACE`]. Pure: callers pass the
 /// clock reading. The completion stays pending while background agents or jobs
-/// run; the grace starts again when none is left.
+/// run or the connection is being restored; the grace starts again when
+/// neither is left.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TurnEndHold {
     /// A turn ended and its alert has not been told or dropped.
@@ -55,7 +59,7 @@ impl TurnEndHold {
     }
 
     /// What runs now, seen at any time while an alert is pending. The main
-    /// agent running drops it; background work blocks it;
+    /// agent running drops it; background work or a reconnection blocks it;
     /// once nothing blocks a blocked one, the grace starts again: `true` then,
     /// and the caller waits for it.
     pub fn observe(&mut self, now: Instant, busy: Busy) -> bool {
@@ -64,7 +68,7 @@ impl TurnEndHold {
         }
         if busy.running {
             self.cancel();
-        } else if busy.background {
+        } else if busy.background || busy.reconnecting {
             self.due = None;
         } else if self.due.is_none() {
             self.due = Some(now + FINISHED_GRACE);
@@ -290,6 +294,7 @@ mod tests {
     const FREE: Busy = Busy {
         running: false,
         background: false,
+        reconnecting: false,
     };
     const BACKGROUND: Busy = Busy {
         background: true,
@@ -371,9 +376,13 @@ mod tests {
     }
 
     #[test]
-    fn a_backend_exit_never_tells_a_stale_end() {
+    fn a_backend_exit_or_reconnection_never_tells_a_stale_end() {
         let t = Instant::now();
         let end = t + FINISHED_GRACE;
+        let reconnecting = Busy {
+            reconnecting: true,
+            ..FREE
+        };
         // An exit cancels, a blocked completion included: it cannot re-arm.
         let mut hold = TurnEndHold::default();
         hold.settled(t);
@@ -381,6 +390,32 @@ mod tests {
         hold.cancel();
         assert!(!hold.observe(end, FREE));
         assert!(!hold.release(end + FINISHED_GRACE, FREE));
+        // While reconnecting nothing is told, even past the deadline.
+        hold.settled(t);
+        assert!(!hold.release(end, reconnecting));
+        assert!(!hold.release(end + 100 * SEC, reconnecting));
+        // The snapshot says idle: a fresh grace, then one alert.
+        let seen = end + 100 * SEC;
+        assert!(hold.observe(seen, FREE));
+        assert!(!hold.release(seen + FINISHED_GRACE - Duration::from_millis(1), FREE));
+        assert!(hold.release(seen + FINISHED_GRACE, FREE));
+        // The snapshot says running, or background work: none now, none ever
+        // for the running one.
+        hold.settled(t);
+        hold.observe(t + SEC, reconnecting);
+        hold.observe(
+            seen,
+            Busy {
+                running: true,
+                ..FREE
+            },
+        );
+        assert!(!hold.observe(seen + SEC, FREE));
+        assert!(!hold.release(seen + 2 * FINISHED_GRACE, FREE));
+        hold.settled(t);
+        hold.observe(t + SEC, reconnecting);
+        assert!(!hold.observe(seen, BACKGROUND));
+        assert!(hold.pending());
     }
 
     fn listed(activity: Activity, generation: u64) -> Listing {
