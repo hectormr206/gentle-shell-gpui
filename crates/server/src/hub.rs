@@ -124,9 +124,17 @@ struct Seen {
     os: Option<String>,
     /// Its sessions as it last listed them, those closed with undo left out.
     sessions: Vec<SessionInfo>,
-    /// How many times each listed session's activity changed since the hub
-    /// first saw it: lists arrive one by one, the phone feed's signal may not.
+    /// A number for each listed session's activity, new each time it changes
+    /// or the session is listed again after being gone ([`revision`]): lists
+    /// arrive one by one, the phone feed's signal may not.
     generations: std::collections::HashMap<String, u64>,
+}
+
+/// A number no earlier call returned, so a session that closes and comes
+/// back never repeats the one a notification was waiting on.
+fn revision() -> u64 {
+    static REVISION: AtomicU64 = AtomicU64::new(0);
+    REVISION.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 impl Seen {
@@ -153,16 +161,16 @@ impl Seen {
         let activity = |s: &SessionInfo| s.activity.unwrap_or(Activity::Idle);
         let mut generations = std::collections::HashMap::new();
         for session in &sessions {
-            let mut count = self.generations.get(&session.id).copied().unwrap_or(0);
-            if self
+            let unchanged = self
                 .sessions
                 .iter()
                 .find(|old| old.id == session.id)
-                .is_some_and(|old| activity(old) != activity(session))
-            {
-                count += 1;
-            }
-            generations.insert(session.id.clone(), count);
+                .is_some_and(|old| activity(old) == activity(session));
+            let number = match self.generations.get(&session.id) {
+                Some(number) if unchanged => *number,
+                _ => revision(),
+            };
+            generations.insert(session.id.clone(), number);
         }
         self.generations = generations;
         self.sessions = sessions;
@@ -1360,29 +1368,42 @@ mod tests {
     }
 
     #[test]
-    fn a_session_counts_the_times_its_activity_changed() {
-        let generation =
-            |seen: &Seen| seen.to_json("x", "x", false)["sessions"][0]["generation"].clone();
+    fn a_session_numbers_its_activity_changes_and_never_repeats_a_number() {
+        let generation = |seen: &Seen| {
+            seen.to_json("x", "x", false)["sessions"][0]["generation"]
+                .as_u64()
+                .unwrap()
+        };
         let mut seen = Seen::new();
         seen.connected(1, None);
         seen.listed(vec![session("a", Activity::Working)]);
-        assert_eq!(generation(&seen), 0);
+        let first = generation(&seen);
         // The list says it again, or only `since` moved: not a change.
         seen.listed(vec![SessionInfo {
             since: Some(900),
             ..session("a", Activity::Working)
         }]);
-        assert_eq!(generation(&seen), 0);
+        assert_eq!(generation(&seen), first);
         seen.listed(vec![session("a", Activity::Idle)]);
-        assert_eq!(generation(&seen), 1);
+        let idle = generation(&seen);
+        assert!(idle > first);
         seen.listed(vec![SessionInfo {
             since: Some(9_000),
             ..session("a", Activity::Idle)
         }]);
-        assert_eq!(generation(&seen), 1);
-        seen.listed(vec![session("a", Activity::Working)]);
+        assert_eq!(generation(&seen), idle);
+        // Closed with undo and brought back, or its machine forgotten and
+        // listed again: never a number it had before.
+        seen.listed(vec![SessionInfo {
+            closed: true,
+            ..session("a", Activity::Idle)
+        }]);
         seen.listed(vec![session("a", Activity::Idle)]);
-        assert_eq!(generation(&seen), 3);
+        let back = generation(&seen);
+        assert!(back > idle);
+        let mut other = Seen::new();
+        other.listed(vec![session("a", Activity::Idle)]);
+        assert!(generation(&other) > back);
     }
 
     #[test]

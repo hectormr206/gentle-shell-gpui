@@ -561,8 +561,11 @@ pub fn notify(hub: Arc<Hub>, sender: Arc<Sender>, state: PathBuf) {
         if !alive {
             break;
         }
+        // Before sampling: a deadline that falls during it is judged on the
+        // next wake, never on a state older than the time it is judged at.
+        let now = Instant::now();
         let after = states(&hub.machines());
-        let found = held.settle(changes(&before, &after), &after, Instant::now());
+        let found = held.settle(changes(&before, &after), &after, now);
         // Read as they are now: the owner may have changed them.
         let channels = crate::notify::Channels::load(&state);
         let targets = channels.targets(!sender.store.list().is_empty());
