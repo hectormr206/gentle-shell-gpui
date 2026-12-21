@@ -222,12 +222,21 @@ impl SessionView {
             .get("engram")
             .filter(|_| !collapse)
             .and_then(|s| Some((s.clone(), gentle_core::engram::status_target(s)?)));
+        // The t/s meter's status (`tps` key): its speed in a chip of its own,
+        // the whole line on click; a narrow pane keeps it under the overflow.
+        let tps = self
+            .extension
+            .statuses
+            .get("tps")
+            .filter(|_| !collapse)
+            .and_then(|s| Some((s.clone(), tps_label(s)?)));
         let statuses: Vec<(String, String)> = self
             .extension
             .statuses
             .iter()
             .filter(|(k, _)| !matches!(k.as_str(), "gentle:mode" | "gentle:yolo" | "gentle-jobs"))
             .filter(|(k, _)| memory.is_none() || k.as_str() != "engram")
+            .filter(|(k, _)| tps.is_none() || k.as_str() != "tps")
             .map(|(k, s)| {
                 let text = if k == "engram" {
                     memory_status_text(s, cx)
@@ -261,6 +270,9 @@ impl SessionView {
             // Each control brings its own 4px inset (an xsmall button's box),
             // so a hairline gap reads as one group: ~10px between glyphs.
             .gap_0p5()
+            .when_some(tps, |this, (status, label)| {
+                this.child(render_tps_chip(status, label))
+            })
             .when(!folded.is_empty(), |this| {
                 let tip = folded.join("\n");
                 this.child(
@@ -1533,6 +1545,33 @@ pub(in crate::features::session) fn parse_rate_limit(message: &str) -> Option<(u
     .then(|| (percent, window.to_string()))
 }
 
+/// The speed part of a t/s meter status: `⚡ 99.4 t/s e2e · 9.0s TTFT` →
+/// `99.4 t/s e2e`. `None` when nothing is left to show.
+fn tps_label(status: &str) -> Option<String> {
+    let speed = status.split(" · ").next()?.trim_start_matches('⚡').trim();
+    (!speed.is_empty()).then(|| speed.to_string())
+}
+
+/// The t/s chip: the speed beside the activity icons; a click opens the
+/// meter's whole status line.
+fn render_tps_chip(status: String, label: String) -> AnyElement {
+    chip_popover(
+        ChipPopoverOptions::new("tps-meter", IconName::Zap, ui::muted(), label).title("t/s"),
+        move || {
+            vec![
+                div()
+                    .min_w_0()
+                    .text_size(ui::code_rems(12.))
+                    .font_family(ui::mono())
+                    .text_color(ui::muted())
+                    .child(status.clone())
+                    .into_any_element(),
+            ]
+        },
+    )
+    .into_any_element()
+}
+
 /// `seven_day` → `7d`, `five_hour` → `5h`.
 fn limit_label(window: &str) -> String {
     let short = window
@@ -1545,7 +1584,22 @@ fn limit_label(window: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{limit_label, parse_rate_limit};
+    use super::{limit_label, parse_rate_limit, tps_label};
+
+    #[test]
+    fn tps_label_keeps_only_the_speed() {
+        assert_eq!(
+            tps_label("⚡ 99.4 t/s e2e · 9.0s TTFT"),
+            Some("99.4 t/s e2e".to_string())
+        );
+        assert_eq!(
+            tps_label("⚡ 84.2 t/s · 1.3s TTFT · 🧠 40%"),
+            Some("84.2 t/s".to_string())
+        );
+        assert_eq!(tps_label("84.2 t/s"), Some("84.2 t/s".to_string()));
+        assert_eq!(tps_label("⚡ "), None);
+        assert_eq!(tps_label(""), None);
+    }
 
     #[test]
     fn rate_limit_warnings_parse() {
