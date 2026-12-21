@@ -82,11 +82,10 @@ impl SessionView {
                 .timer(gentle_core::alert_timing::FINISHED_GRACE)
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let released = this.activity.turn_end.release(
-                    Instant::now(),
-                    this.transcript.running,
-                    this.background_running(),
-                );
+                let released = this
+                    .activity
+                    .turn_end
+                    .release(Instant::now(), this.turn_busy());
                 if released {
                     crate::features::alerts::fire(
                         gentle_core::notifications::Alert::TurnEnded,
@@ -99,19 +98,25 @@ impl SessionView {
         .detach();
     }
 
-    /// This tab has background agents or jobs running.
-    fn background_running(&self) -> bool {
+    /// What keeps this tab's turn end from being told.
+    fn turn_busy(&self) -> gentle_core::alert_timing::Busy {
         let tab = self.resources();
-        tab.agents_running + tab.jobs_running > 0
+        gentle_core::alert_timing::Busy {
+            running: self.transcript.running,
+            background: tab.agents_running + tab.jobs_running > 0,
+            reconnecting: self.reconnecting,
+        }
     }
 
     fn handle(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {
         self.handle_incoming(incoming, window, cx);
-        // The last background agent or job may just have ended.
-        if self.activity.turn_end.blocked()
-            && !self.transcript.running
-            && !self.background_running()
-            && self.activity.turn_end.background_idle(Instant::now())
+        // Background work may have started or ended, the agent may run, or a
+        // snapshot may have settled a reconnection.
+        if self.activity.turn_end.pending()
+            && self
+                .activity
+                .turn_end
+                .observe(Instant::now(), self.turn_busy())
         {
             self.wait_turn_end(window, cx);
         }
@@ -128,6 +133,8 @@ impl SessionView {
                 self.backend.stderr.push_back(line);
             }
             Incoming::Exited(code) => {
+                // The turn that ended belongs to a backend that is gone.
+                self.activity.turn_end.cancel();
                 self.backend.status = BackendStatus::Exited(code);
                 self.usage.compacting = false;
                 self.transcript.interrupt();
