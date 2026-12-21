@@ -2646,6 +2646,9 @@ pub struct SessionInfo {
     /// Its conversation file on the server's machine: what a tab on that
     /// machine shows at once while the agent wakes.
     pub session_file: Option<String>,
+    /// A number for `activity`, new each time it changes; older servers
+    /// send none.
+    pub generation: Option<u64>,
 }
 
 impl SessionInfo {
@@ -2662,6 +2665,7 @@ impl SessionInfo {
             closed: false,
             hibernated: false,
             session_file: None,
+            generation: None,
         }
     }
 
@@ -2690,6 +2694,9 @@ impl SessionInfo {
         }
         if let Some(file) = &self.session_file {
             entry["sessionFile"] = json!(file);
+        }
+        if let Some(generation) = self.generation {
+            entry["generation"] = json!(generation);
         }
         entry
     }
@@ -2721,6 +2728,7 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 closed: entry["closed"] == true,
                 hibernated: entry["hibernated"] == true,
                 session_file: text(entry, "sessionFile"),
+                generation: entry["generation"].as_u64(),
             })
         })
         .collect()
@@ -4468,6 +4476,23 @@ mod tests {
     }
 
     #[test]
+    fn a_session_carries_its_generation_and_an_older_list_has_none() {
+        let list = [SessionInfo {
+            generation: Some(7),
+            ..SessionInfo::named("s", "web")
+        }];
+        let sent = sessions(&list);
+        assert_eq!(sent["sessions"][0]["generation"], 7);
+        assert_eq!(parse_sessions(&sent), list);
+        let old = json!({"type": "sessions", "sessions": [{"id": "c", "title": "t"}]});
+        assert_eq!(parse_sessions(&old)[0].generation, None);
+        assert_eq!(
+            sessions(&[SessionInfo::named("c", "t")])["sessions"][0].get("generation"),
+            None
+        );
+    }
+
+    #[test]
     fn session_entries_round_trip_and_unknown_fields_are_dropped() {
         let list = [
             SessionInfo::named("a", "web"),
@@ -4482,6 +4507,7 @@ mod tests {
                 closed: true,
                 hibernated: false,
                 session_file: None,
+                generation: Some(3),
             },
         ];
         assert_eq!(parse_sessions(&sessions(&list)), list);

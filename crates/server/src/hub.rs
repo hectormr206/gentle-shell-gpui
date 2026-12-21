@@ -166,10 +166,15 @@ impl Seen {
                 .iter()
                 .find(|old| old.id == session.id)
                 .is_some_and(|old| activity(old) == activity(session));
-            let number = match self.generations.get(&session.id) {
-                Some(number) if unchanged => *number,
-                _ => revision(),
-            };
+            // The server's own number when it sends one: it saw every
+            // change. An older server's sessions are numbered here.
+            let number =
+                session
+                    .generation
+                    .unwrap_or_else(|| match self.generations.get(&session.id) {
+                        Some(number) if unchanged => *number,
+                        _ => revision(),
+                    });
             generations.insert(session.id.clone(), number);
         }
         self.generations = generations;
@@ -1404,6 +1409,26 @@ mod tests {
         let mut other = Seen::new();
         other.listed(vec![session("a", Activity::Idle)]);
         assert!(generation(&other) > back);
+    }
+
+    #[test]
+    fn a_servers_own_generation_is_the_one_handed_on() {
+        let mut seen = Seen::new();
+        seen.connected(1, None);
+        let listed = |activity, generation| SessionInfo {
+            generation: Some(generation),
+            ..session("a", activity)
+        };
+        seen.listed(vec![listed(Activity::Idle, 40)]);
+        assert_eq!(
+            seen.to_json("x", "x", false)["sessions"][0]["generation"],
+            40
+        );
+        seen.listed(vec![listed(Activity::Idle, 42)]);
+        assert_eq!(
+            seen.to_json("x", "x", false)["sessions"][0]["generation"],
+            42
+        );
     }
 
     #[test]

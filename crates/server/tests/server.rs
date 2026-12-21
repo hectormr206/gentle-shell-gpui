@@ -5326,6 +5326,36 @@ fn finished_is_not_told_when_the_session_works_again_within_the_grace() {
     assert!(!told_within(&listener, Duration::from_secs(13)), "told");
 }
 
+/// The list numbers each session's activity: a new number when what it does
+/// changes, the same one however else the list is sent again.
+#[test]
+fn the_session_list_numbers_a_sessions_activity_and_only_its_changes() {
+    let scratch = Scratch::new("gen");
+    let client = scratch.client();
+    let project = scratch.0.join("project");
+    let session = open_for_sweep(&client, &project);
+    attach_for_sweep(&client, &session);
+    let number = |activity: &str| {
+        client.send(&json!({"type": "list"})).unwrap();
+        entry_where(&client, &session, |entry| entry["state"] == activity)["generation"]
+            .as_u64()
+            .expect("a generation")
+    };
+    let idle = number("idle");
+    assert_eq!(number("idle"), idle);
+    sent(&client, &session, "run", json!({"type": "run"}), "working");
+    let working = number("working");
+    assert!(working > idle);
+    sent(
+        &client,
+        &session,
+        "settle",
+        json!({"type": "settle"}),
+        "idle",
+    );
+    assert!(number("idle") > working);
+}
+
 fn machine(name: &str, fingerprint: &str) -> Value {
     json!({"name": name, "host": name, "port": 22, "fingerprint": fingerprint})
 }
