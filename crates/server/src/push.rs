@@ -288,8 +288,9 @@ pub enum Change {
 }
 
 /// The sessions' states in a `machines` list: (machine, session) → (state,
-/// title, machine name).
-pub type States = std::collections::HashMap<(String, String), (String, String, String)>;
+/// title, machine name, since). `since` is when the session's activity last
+/// changed; the hub may hand over only the latest of several states.
+pub type States = std::collections::HashMap<(String, String), (String, String, String, u64)>;
 
 pub fn states(machines: &Value) -> States {
     let mut out = States::new();
@@ -320,7 +321,12 @@ pub fn states(machines: &Value) -> States {
                     id.to_string(),
                     session["id"].as_str().unwrap_or_default().to_string(),
                 ),
-                (state.to_string(), title, name.to_string()),
+                (
+                    state.to_string(),
+                    title,
+                    name.to_string(),
+                    session["since"].as_u64().unwrap_or_default(),
+                ),
             );
         }
     }
@@ -354,9 +360,10 @@ pub fn changes(before: &States, after: &States) -> Vec<((String, String), Change
 /// (`gentle_core::alert_timing::FINISHED_GRACE`; the server has no core).
 pub const FINISHED_GRACE: Duration = Duration::from_secs(10);
 
-/// "Finished" changes waiting out [`FINISHED_GRACE`], by when they are due.
+/// "Finished" changes waiting out [`FINISHED_GRACE`]: when each is due, and
+/// the `since` of the idle state that armed it.
 #[derive(Default)]
-pub struct Held(std::collections::HashMap<(String, String), Instant>);
+pub struct Held(std::collections::HashMap<(String, String), (Instant, u64)>);
 
 impl Held {
     /// Takes the `found` changes of the `after` states at `now` and returns
@@ -372,18 +379,25 @@ impl Held {
         let mut out = Vec::new();
         for (key, change) in found {
             if change == Change::Finished {
-                self.0.entry(key).or_insert(now + FINISHED_GRACE);
+                let since = after.get(&key).map_or(0, |state| state.3);
+                self.0.entry(key).or_insert((now + FINISHED_GRACE, since));
             } else {
                 self.0.remove(&key);
                 out.push((key, change));
             }
         }
-        self.0.retain(|key, due| {
-            let idle = after.get(key).is_some_and(|(state, ..)| state == "idle");
-            if idle && *due <= now {
+        self.0.retain(|key, (due, armed)| {
+            let Some((state, .., since)) = after.get(key) else {
+                return false;
+            };
+            // Idle again with newer activity: it worked in between unseen.
+            if state == "idle" && since != armed {
+                (*due, *armed) = (now + FINISHED_GRACE, *since);
+            }
+            if state == "idle" && *due <= now {
                 out.push((key.clone(), Change::Finished));
             }
-            idle && *due > now
+            state == "idle" && *due > now
         });
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
@@ -391,7 +405,7 @@ impl Held {
 
     /// When the earliest held "Finished" is due.
     pub fn next_due(&self) -> Option<Instant> {
-        self.0.values().min().copied()
+        self.0.values().map(|(due, _)| *due).min()
     }
 }
 
@@ -555,7 +569,7 @@ pub fn notify(hub: Arc<Hub>, sender: Arc<Sender>, state: PathBuf) {
                 .as_ref()
                 .and_then(|_| crate::notify::tailnet_name());
             for (key, change) in found {
-                let (_, title, machine_name) = &after[&key];
+                let (_, title, machine_name, _) = &after[&key];
                 // Approve and Deny on the notification for a yes/no question.
                 let question = (change == Change::NeedsYou)
                     .then(|| hub.confirm_question(&key.0, &key.1))
@@ -628,7 +642,7 @@ mod tests {
         );
         // Its title is its folder's name when it has none; title and state only.
         let after = at("waiting");
-        let (_, title, name) = &after[&key];
+        let (_, title, name, _) = &after[&key];
         let message = message(&key, (title, name), &Change::NeedsYou, Some("q1"));
         assert_eq!(message["title"], "gentle-pi");
         assert_eq!(message["body"], "Needs you · mac");
@@ -682,6 +696,34 @@ mod tests {
         assert_eq!(
             step(&mut held, "working", "error", 12),
             vec![(key, Change::Failed)]
+        );
+    }
+
+    #[test]
+    fn a_finished_session_that_worked_unseen_waits_its_grace_again() {
+        let key = ("mac".to_string(), "s1".to_string());
+        let at = |state, since| {
+            let mut list = machines(state);
+            list[0]["sessions"][0]["since"] = json!(since);
+            states(&list)
+        };
+        let t = Instant::now();
+        let secs = Duration::from_secs;
+        let mut held = Held::default();
+        let after = at("idle", 100);
+        assert_eq!(
+            held.settle(changes(&at("working", 50), &after), &after, t),
+            vec![]
+        );
+        // The hub handed over idle again, its working interval never seen:
+        // the old deadline no longer counts.
+        let after = at("idle", 200);
+        assert_eq!(held.settle(vec![], &after, t + secs(6)), vec![]);
+        assert_eq!(held.settle(vec![], &after, t + secs(10)), vec![]);
+        assert_eq!(held.next_due(), Some(t + secs(6) + FINISHED_GRACE));
+        assert_eq!(
+            held.settle(vec![], &after, t + secs(16)),
+            vec![(key, Change::Finished)]
         );
     }
 

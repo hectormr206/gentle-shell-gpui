@@ -5239,6 +5239,93 @@ fn ntfy_is_set_kept_owner_only_and_a_test_says_why_it_did_not_go() {
     );
 }
 
+/// A phone-access host with ntfy pointed at a loopback listener, and one
+/// attached session: what ntfy is told shows as connections to the listener.
+fn ntfy_watched_session(name: &str) -> (Scratch, Connection, String, std::net::TcpListener) {
+    let scratch = Scratch::new(name);
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={}", free_port()))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!(
+        "https://127.0.0.1:{}/gentle-x1",
+        listener.local_addr().unwrap().port()
+    );
+    client
+        .send(&relay::set_ntfy(Some(&relay::NtfySetting {
+            url,
+            token: None,
+        })))
+        .unwrap();
+    next(&client, "notify");
+    client.send(&relay::make_host(&[])).unwrap();
+    web_of(&client);
+    let project = scratch.0.join("project");
+    let session = open_for_sweep(&client, &project);
+    attach_for_sweep(&client, &session);
+    (scratch, client, session, listener)
+}
+
+/// Whether ntfy was told something within `wait`.
+fn told_within(listener: &std::net::TcpListener, wait: Duration) -> bool {
+    let end = std::time::Instant::now() + wait;
+    while std::time::Instant::now() < end {
+        if listener.accept().is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// "Finished" goes out only once the session stayed idle for the grace.
+#[test]
+fn finished_is_told_only_after_the_session_stays_idle_for_the_grace() {
+    let (_scratch, client, session, listener) = ntfy_watched_session("fing");
+    sent(&client, &session, "run", json!({"type": "run"}), "working");
+    sent(
+        &client,
+        &session,
+        "settle",
+        json!({"type": "settle"}),
+        "idle",
+    );
+    assert!(
+        !told_within(&listener, Duration::from_secs(8)),
+        "told early"
+    );
+    assert!(told_within(&listener, Duration::from_secs(6)), "never told");
+}
+
+/// A session that works again during the grace never finished.
+#[test]
+fn finished_is_not_told_when_the_session_works_again_within_the_grace() {
+    let (_scratch, client, session, listener) = ntfy_watched_session("finw");
+    sent(&client, &session, "run", json!({"type": "run"}), "working");
+    sent(
+        &client,
+        &session,
+        "settle",
+        json!({"type": "settle"}),
+        "idle",
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    sent(
+        &client,
+        &session,
+        "again",
+        json!({"type": "run"}),
+        "working",
+    );
+    assert!(!told_within(&listener, Duration::from_secs(13)), "told");
+}
+
 fn machine(name: &str, fingerprint: &str) -> Value {
     json!({"name": name, "host": name, "port": 22, "fingerprint": fingerprint})
 }
