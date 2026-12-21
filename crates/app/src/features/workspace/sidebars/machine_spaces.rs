@@ -2072,6 +2072,54 @@ mod tests {
         assert!(before.iter().all(|message| message["type"] != "open"));
     }
 
+    /// New terminal in a folder group's `+` opens a shell on that machine
+    /// in the group's folder.
+    #[gpui_kit::test]
+    fn a_folder_groups_new_terminal_opens_a_shell_in_its_folder(cx: &mut TestAppContext) {
+        use remote::TestTerminalConnections;
+
+        cx.executor().allow_parking();
+        let sessions = vec![started("inside", "/srv/app", 10)];
+        let (workspace, mut cx, _saved, _scratch, _received) =
+            served_with(cx, "group-terminal", sessions, true);
+        let mut hello = pi_rpc::remote::plain::hello();
+        hello["terminalSessions"] = true.into();
+        let (desktop, relay) = relay_pair();
+        cx.update(|_, cx| {
+            let mut queue = TestTerminalConnections::default();
+            queue.0.push_back((desktop, hello));
+            cx.set_global(queue);
+        });
+        // Second: New terminal.
+        pick_from_plus_at(
+            &workspace,
+            "machine-folder-new-session-0-0",
+            "down down enter",
+            &mut cx,
+        );
+        let open = next_record(&mut cx, &relay);
+        assert_eq!(open["type"], "terminal_open");
+        assert_eq!(open["cwd"], "/srv/app");
+    }
+
+    /// While its machine offers no terminals, a folder group's `+` has no
+    /// New terminal: its second item is Continue last session.
+    #[gpui_kit::test]
+    fn a_folder_group_plus_without_terminals_skips_new_terminal(cx: &mut TestAppContext) {
+        let sessions = vec![started("inside", "/srv/app", 10)];
+        let (workspace, mut cx, _saved, _scratch, received) =
+            served(cx, "group-no-terminal", sessions);
+        pick_from_plus_at(
+            &workspace,
+            "machine-folder-new-session-0-0",
+            "down down enter",
+            &mut cx,
+        );
+        let (attach, before) = sent(&received, "attach");
+        assert_eq!(attach["session"], "inside");
+        assert!(before.iter().all(|message| message["type"] != "open"));
+    }
+
     /// A folder a machine workspace holds is one row with one `+`: its
     /// sessions list under the workspace, with no group of the same folder.
     #[gpui_kit::test]
