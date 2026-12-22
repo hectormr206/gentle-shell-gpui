@@ -3600,7 +3600,8 @@ mod tests {
         cx.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
                 let id = ws.spaces[0].tabs[0].id;
-                ws.answer_remote_tab_close(0, id, answer, remember, window, cx);
+                let close = super::super::super::remote_close::CloseAnswer::remembered(answer);
+                ws.answer_remote_tab_close(0, id, close, remember, window, cx);
             })
         });
     }

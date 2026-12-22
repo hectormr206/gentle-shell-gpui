@@ -1865,13 +1865,13 @@ impl Workspace {
             self.close_unbuilt_tab(space, index, window, cx);
             return;
         }
-        let Some(answer) = self.ask_remote_close(space, index, window, cx) else {
+        let Some(close) = self.ask_remote_close(space, index, window, cx) else {
             return;
         };
         let leaves = self.spaces[space].tabs[index].leaves();
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
         let busy = self.busy_titles(leaves, cx);
-        self.close_tab_after_checks(space, index, (unsaved, busy), answer, window, cx);
+        self.close_tab_after_checks(space, index, (unsaved, busy), close, window, cx);
     }
 
     /// Close tab `index` once its unsaved files and busy agents were settled:
@@ -1881,13 +1881,14 @@ impl Workspace {
         space: usize,
         index: usize,
         (unsaved, busy): (Vec<SharedString>, Vec<SharedString>),
-        answer: gentle_core::remote_tab_close::RemoteTabClose,
+        close: super::remote_close::CloseAnswer,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if unsaved.is_empty() && busy.is_empty() {
-            self.settle_remote_close(space, index, answer, cx);
-            self.request_tab_close(space, index, window, cx);
+            if self.settle_remote_close(space, index, &close, window, cx) {
+                self.request_tab_close(space, index, window, cx);
+            }
             return;
         }
         let Some(id) = self
@@ -1904,8 +1905,9 @@ impl Workspace {
                 .spaces
                 .get(space)
                 .and_then(|s| s.tabs.iter().position(|t| t.id == id));
-            if let Some(index) = index {
-                this.settle_remote_close(space, index, answer, cx);
+            if let Some(index) = index
+                && this.settle_remote_close(space, index, &close, window, cx)
+            {
                 this.request_tab_close(space, index, window, cx);
             }
         };

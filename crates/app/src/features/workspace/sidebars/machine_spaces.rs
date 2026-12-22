@@ -5021,4 +5021,117 @@ mod tests {
         assert!(asking(&mut cx), "asked again");
         assert!(closed_ids(&saved, &received, &mut cx).is_empty());
     }
+
+    // ── One tab's question covers only the agents it was about ───────────
+
+    /// Open session `id` and move its pane into the tab holding `into`.
+    fn join(
+        workspace: &Entity<Workspace>,
+        saved: &SavedMachine,
+        id: &str,
+        into: crate::features::workspace::PaneId,
+        cx: &mut VisualTestContext,
+    ) -> (
+        std::sync::mpsc::Receiver<serde_json::Value>,
+        std::sync::Arc<pi_rpc::remote::RemoteSession>,
+    ) {
+        let agent = open_played(workspace, saved, id, cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let joined = ws.spaces[0].tabs[ws.spaces[0].active].id;
+                ws.reveal_pane(into, window, cx);
+                let below = super::super::super::DropZone::Bottom;
+                ws.drop_tab_on_pane(joined, into, below, window, cx);
+            })
+        });
+        draw(cx);
+        agent
+    }
+
+    fn close_the_tab(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let id = ws.spaces[0].tabs[ws.spaces[0].active].id;
+                ws.close_tab_by_id(id, window, cx);
+            })
+        });
+        draw(cx);
+    }
+
+    fn click_end(cx: &mut VisualTestContext) {
+        let end = center(cx, "remote-close-end");
+        cx.simulate_click(end, gpui_kit::Modifiers::none());
+        draw(cx);
+    }
+
+    #[gpui_kit::test]
+    fn an_agent_joining_a_tab_before_its_warning_is_accepted_is_asked_about(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, mut cx, saved, _scratch, received) =
+            served(cx, "tab-uncovered", two_sessions());
+        let _first = open_played(&workspace, &saved, "first", &mut cx);
+        let first = workspace.read_with(&cx, |ws, _| ws.focused_pane().unwrap());
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let what = (
+                    crate::shared::pane::PaneKind::Terminal,
+                    std::env::temp_dir(),
+                );
+                let axis = crate::shared::pane::SplitAxis::Horizontal;
+                ws.split(axis, Some(what), false, window, cx);
+                let shell = ws.focused_pane().unwrap();
+                ws.panes.get_mut(&shell).unwrap().running = true;
+            })
+        });
+        close_the_tab(&workspace, &mut cx);
+        assert!(asking(&mut cx));
+        click_end(&mut cx);
+        assert!(dialog(&mut cx) && !asking(&mut cx), "the local warning");
+        // Another agent joins the tab before the warning is accepted.
+        let warning = cx.update(|window, cx| window.focused(cx)).unwrap();
+        let _second = join(&workspace, &saved, "second", first, &mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            let tab = ws.spaces[0]
+                .tabs
+                .iter()
+                .find(|t| t.leaves().contains(&first));
+            assert_eq!(tab.unwrap().leaves().len(), 3, "the agent joined the tab");
+        });
+        cx.update(|window, cx| window.focus(&warning, cx));
+        draw(&mut cx);
+        cx.simulate_keystrokes("enter");
+        draw(&mut cx);
+        assert!(asking(&mut cx), "asked again");
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_with_two_remote_agents_asks_about_both(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received) = served(cx, "tab-two", two_sessions());
+        let _first = open_played(&workspace, &saved, "first", &mut cx);
+        let first = workspace.read_with(&cx, |ws, _| ws.focused_pane().unwrap());
+        let _second = join(&workspace, &saved, "second", first, &mut cx);
+        close_the_tab(&workspace, &mut cx);
+        assert!(asking(&mut cx));
+        let why = cx.update(|_, cx| {
+            crate::shared::language::text(cx, "workspace.remote_close.many.why").replace("{}", "2")
+        });
+        let shown: &'static str = format!("remote-close-why: {why}").leak();
+        assert!(cx.debug_bounds(shown).is_some(), "{shown}");
+        click_end(&mut cx);
+        assert!(!dialog(&mut cx));
+        assert_eq!(closed_ids(&saved, &received, &mut cx), ["first", "second"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_with_one_remote_agent_takes_one_question(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received) = served(cx, "tab-one", two_sessions());
+        let _first = open_played(&workspace, &saved, "first", &mut cx);
+        close_the_tab(&workspace, &mut cx);
+        assert!(asking(&mut cx));
+        click_end(&mut cx);
+        assert!(!dialog(&mut cx));
+        assert_eq!(closed_ids(&saved, &received, &mut cx), ["first"]);
+    }
 }

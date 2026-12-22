@@ -58,6 +58,31 @@ type Answer = Rc<dyn Fn(&mut Workspace, RemoteTabClose, &mut Window, &mut Contex
 /// A remote agent, as its machine's key and its session.
 type Agent = (String, String);
 
+/// How to close a tab's remote agents: the answer and, when it was just
+/// asked, the agents the question was about. A remembered one covers any.
+pub(super) struct CloseAnswer {
+    answer: RemoteTabClose,
+    covered: Option<Vec<Agent>>,
+}
+
+#[cfg(test)]
+impl CloseAnswer {
+    /// An answer not tied to the agents of one question.
+    pub(super) fn remembered(answer: RemoteTabClose) -> Self {
+        Self {
+            answer,
+            covered: None,
+        }
+    }
+}
+
+/// Whether End was said, and closing now would reach an agent it wasn't
+/// said of.
+fn beyond_question(answer: RemoteTabClose, covered: Option<&[Agent]>, agents: &[Agent]) -> bool {
+    answer == RemoteTabClose::End
+        && covered.is_some_and(|covered| agents.iter().any(|agent| !covered.contains(agent)))
+}
+
 /// What the question says and its two answers.
 #[derive(Clone)]
 struct Question {
@@ -145,58 +170,95 @@ impl Workspace {
         index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<RemoteTabClose> {
-        let Some((id, title, machine)) = self.remote_close_question(space, index, cx) else {
-            return Some(RemoteTabClose::Ask);
-        };
-        match choice(cx) {
-            RemoteTabClose::Ask => {
-                self.ask_remote_close_question(space, id, title, machine, window, cx);
-                None
+    ) -> Option<CloseAnswer> {
+        let answer = match self.remote_close_question(space, index, cx) {
+            None => RemoteTabClose::Ask,
+            Some(_) if choice(cx) != RemoteTabClose::Ask => choice(cx),
+            Some(asked) => {
+                self.ask_remote_close_question(space, asked, window, cx);
+                return None;
             }
-            answer => Some(answer),
-        }
+        };
+        Some(CloseAnswer {
+            answer,
+            covered: None,
+        })
     }
 
-    /// The tab's agent that needs an answer, its tab's title and the machine
-    /// it runs on: the first one when a tab holds more than one.
+    /// The question over tab `index`, with its id and the agents it covers:
+    /// none when no agent of it needs an answer.
     fn remote_close_question(
         &self,
         space: usize,
         index: usize,
         cx: &App,
-    ) -> Option<(usize, String, String)> {
+    ) -> Option<(usize, Question, Vec<Agent>)> {
         let tab = self.spaces.get(space)?.tabs.get(index)?;
         if !tab.is_built() {
             return None;
         }
-        let (pane, machine) = tab.leaves().into_iter().find_map(|pane| {
-            let agent = self.pane_agent(pane, cx)?;
-            let agent = agent.read(cx);
-            if !agent.close_needs_asking(cx) {
-                return None;
-            }
-            Some((pane, agent.remote_machine()?.to_string()))
-        })?;
-        Some((tab.id, self.pane_title(pane).to_string(), machine))
+        let leaves = tab.leaves();
+        let asking: Vec<(PaneId, String)> = leaves
+            .iter()
+            .filter_map(|&pane| {
+                let agent = self.pane_agent(pane, cx)?;
+                let agent = agent.read(cx);
+                if !agent.close_needs_asking(cx) {
+                    return None;
+                }
+                Some((pane, agent.remote_machine()?.to_string()))
+            })
+            .collect();
+        let question = match &asking[..] {
+            [] => return None,
+            [(pane, machine)] => Question::one(&self.pane_title(*pane), machine, cx),
+            _ => Question::many(asking.len(), cx),
+        };
+        Some((tab.id, question, self.agents_of(&leaves, cx)))
     }
 
-    /// Apply `answer` to every agent of the tab that needs one: leave it
-    /// running there, or end it there.
+    /// The remote agents of `panes`.
+    fn agents_of(&self, panes: &[PaneId], cx: &App) -> Vec<Agent> {
+        panes
+            .iter()
+            .filter_map(|&pane| {
+                let agent = self.pane_agent(pane, cx)?;
+                let at = agent.read(cx).remote_session()?;
+                Some((at.machine.clone(), at.session.clone()))
+            })
+            .collect()
+    }
+
+    /// Apply `close` to every agent of the tab that needs it: leave it
+    /// running there, or end it there. False, asking again, when End would
+    /// reach an agent the question didn't cover.
     pub(super) fn settle_remote_close(
         &mut self,
         space: usize,
         index: usize,
-        answer: RemoteTabClose,
-        cx: &mut App,
-    ) {
+        close: &CloseAnswer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(tab) = self.spaces.get(space).and_then(|s| s.tabs.get(index)) else {
-            return;
+            return true;
         };
-        self.apply_remote_close(&tab.leaves(), answer, cx);
+        let leaves = tab.leaves();
+        let agents = self.agents_of(&leaves, cx);
+        if beyond_question(close.answer, close.covered.as_deref(), &agents) {
+            // Once the confirmation just accepted has closed.
+            cx.defer_in(window, move |this, window, cx| {
+                if let Some(asked) = this.remote_close_question(space, index, cx) {
+                    this.ask_remote_close_question(space, asked, window, cx);
+                }
+            });
+            return false;
+        }
+        self.apply_remote_close(&leaves, close.answer, cx);
+        true
     }
 
-    /// [`Self::settle_remote_close`] for `panes`.
+    /// Apply `answer` to the agents of `panes` that need one.
     fn apply_remote_close(&mut self, panes: &[PaneId], answer: RemoteTabClose, cx: &mut App) {
         for &pane in panes {
             let Some(agent) = self.pane_agent(pane, cx) else {
@@ -219,13 +281,13 @@ impl Workspace {
         &mut self,
         space: usize,
         id: usize,
-        answer: RemoteTabClose,
+        close: CloseAnswer,
         remember: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if remember {
-            remember_choice(answer, cx);
+            remember_choice(close.answer, cx);
         }
         let Some(index) = self
             .spaces
@@ -237,7 +299,7 @@ impl Workspace {
         let leaves = self.spaces[space].tabs[index].leaves();
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
         let busy = self.busy_titles(leaves, cx);
-        self.close_tab_after_checks(space, index, (unsaved, busy), answer, window, cx);
+        self.close_tab_after_checks(space, index, (unsaved, busy), close, window, cx);
     }
 
     /// The × of a session row under a machine: a session open as a tab closes
@@ -371,21 +433,15 @@ impl Workspace {
             .collect();
         // The remote agents closing it now reaches: End was said only of
         // those the question covered.
-        let mut agents: Vec<Agent> = remote
-            .iter()
-            .filter_map(|pane| {
-                let agent = self.pane_agent(*pane, cx)?;
-                let at = agent.read(cx).remote_session()?;
-                Some((at.machine.clone(), at.session.clone()))
-            })
-            .collect();
+        let mut agents = self.agents_of(&remote, cx);
         agents.extend(
             listed
                 .iter()
                 .map(|at| (at.machine.clone(), at.session.clone())),
         );
-        let uncovered = matches!(&asked, Some((RemoteTabClose::End, covered))
-            if agents.iter().any(|agent| !covered.contains(agent)));
+        let uncovered = asked
+            .as_ref()
+            .is_some_and(|(answer, covered)| beyond_question(*answer, Some(covered), &agents));
         let asked = asked.map(|(answer, _)| answer).filter(|_| !uncovered);
         let choice = asked.unwrap_or_else(|| choice(cx));
         if asked.is_none() {
@@ -536,9 +592,7 @@ impl Workspace {
     fn ask_remote_close_question(
         &mut self,
         space: usize,
-        id: usize,
-        title: String,
-        machine: String,
+        (id, question, covered): (usize, Question, Vec<Agent>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -546,10 +600,13 @@ impl Workspace {
                            answer: RemoteTabClose,
                            window: &mut Window,
                            cx: &mut Context<Self>| {
+            let close = CloseAnswer {
+                answer,
+                covered: Some(covered.clone()),
+            };
             // Already saved by the dialog.
-            this.answer_remote_tab_close(space, id, answer, false, window, cx);
+            this.answer_remote_tab_close(space, id, close, false, window, cx);
         };
-        let question = Question::one(&title, &machine, cx);
         self.remote_close_dialog(question, Rc::new(answer), window, cx);
     }
 
@@ -575,23 +632,27 @@ impl Workspace {
             let (leaving, ending) = (this.clone(), this.clone());
             let (leave_answer, end_answer) = (answer.clone(), answer.clone());
             let (leave_remember, end_remember) = (remember.clone(), remember.clone());
+            let why = description.clone();
             alert
                 .title(title)
                 .description(description)
                 .child(
-                    div().pt_2().child(
-                        Checkbox::new("remote-close-remember")
-                            .small()
-                            .checked(remember.get())
-                            .label(language::text(cx, "workspace.remote_close.remember"))
-                            .on_click({
-                                let remember = remember.clone();
-                                move |checked: &bool, window, _| {
-                                    remember.set(*checked);
-                                    window.refresh();
-                                }
-                            }),
-                    ),
+                    div()
+                        .pt_2()
+                        .debug_selector(move || format!("remote-close-why: {why}"))
+                        .child(
+                            Checkbox::new("remote-close-remember")
+                                .small()
+                                .checked(remember.get())
+                                .label(language::text(cx, "workspace.remote_close.remember"))
+                                .on_click({
+                                    let remember = remember.clone();
+                                    move |checked: &bool, window, _| {
+                                        remember.set(*checked);
+                                        window.refresh();
+                                    }
+                                }),
+                        ),
                 )
                 .child(
                     div()
