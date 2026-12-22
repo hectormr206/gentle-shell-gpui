@@ -25,6 +25,57 @@ macro_rules! session_row_actions {
 
 session_row_actions!(Pin, Rename, MoveUp, MoveDown, LeaveRunning, Close);
 
+/// A group header's actions and [`GroupAction::ALL`], in menu order.
+macro_rules! group_actions {
+    ($($action:ident),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) enum GroupAction {
+            $($action),+
+        }
+
+        impl GroupAction {
+            pub(super) const ALL: &[Self] = &[$(Self::$action),+];
+        }
+    };
+}
+
+group_actions!(Rename, Badge, NewWorkspace, Ungroup);
+
+/// The header a group menu opened on.
+#[derive(Clone)]
+pub(super) enum GroupRow {
+    /// A project group of this computer's workspaces.
+    Project(String),
+    /// Another machine's sessions of one folder.
+    Folder {
+        machine: String,
+        path: String,
+        connected: bool,
+    },
+}
+
+impl GroupRow {
+    pub(super) fn availability(&self, action: GroupAction) -> Availability {
+        use Availability::{Enabled, Hidden};
+        use GroupAction as A;
+        match self {
+            Self::Project(_) => match action {
+                A::Rename | A::Badge | A::NewWorkspace | A::Ungroup => Enabled,
+            },
+            Self::Folder { connected, .. } => match action {
+                // The group is named by the folder its sessions run in.
+                A::Rename => Hidden,
+                // Nothing keeps a folder's look; its workspace has a badge.
+                A::Badge => Hidden,
+                // Adds the folder as a workspace, which starts an agent in it.
+                A::NewWorkspace => Availability::enabled_if(*connected),
+                // Where sessions run groups them: they can't be ungrouped.
+                A::Ungroup => Hidden,
+            },
+        }
+    }
+}
+
 impl SessionRowAction {
     /// Actions of the same group sit together; a separator parts groups.
     fn group(self) -> u8 {
@@ -288,6 +339,27 @@ mod tests {
             compact,
             on_server,
         })
+    }
+
+    #[test]
+    fn a_folder_group_offers_only_what_applies_to_it() {
+        use super::{Availability as V, GroupAction, GroupRow};
+        let offered = |row: GroupRow| -> Vec<(GroupAction, V)> {
+            GroupAction::ALL
+                .iter()
+                .map(|&action| (action, row.availability(action)))
+                .filter(|(_, how)| *how != V::Hidden)
+                .collect()
+        };
+        assert_eq!(offered(GroupRow::Project("g".into())).len(), 4);
+        for (connected, how) in [(true, V::Enabled), (false, V::Disabled)] {
+            let folder = GroupRow::Folder {
+                machine: "key".into(),
+                path: "/srv/a".into(),
+                connected,
+            };
+            assert_eq!(offered(folder), [(GroupAction::NewWorkspace, how)]);
+        }
     }
 
     #[test]

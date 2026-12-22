@@ -16,6 +16,7 @@
 use super::super::badge::BadgeTarget;
 use super::super::badge::{Mark, workspace_avatar};
 use super::super::{AddMenu, AddMenuAction, SpaceMenuItem, deferred_item};
+use super::SpaceEntry;
 use super::machines::ListedSession;
 use super::parts::{INDENT, ROW};
 use super::*;
@@ -464,7 +465,7 @@ impl Workspace {
     /// A folder picked on `machine` as a workspace: a new one starts an
     /// agent there, as opening a folder as a workspace here does; one
     /// already added only unfolds.
-    pub(super) fn picked_machine_space(
+    pub(in super::super) fn picked_machine_space(
         &mut self,
         machine: &str,
         root: &str,
@@ -506,6 +507,12 @@ impl Workspace {
         let mut changed = self
             .machine_spaces
             .forget_machines(|machine| state.forgot_machine(machine));
+        let folded = self.remote_closed.len();
+        self.remote_closed.retain(|key| {
+            let machine = key.split('\u{1}').next().unwrap_or_default();
+            !state.forgot_machine(machine)
+        });
+        changed |= folded != self.remote_closed.len();
         let open: Vec<(&str, &str)> = self
             .panes
             .values()
@@ -891,6 +898,34 @@ impl Workspace {
         let fold_label =
             language::text(cx, "workspace.machines.toggle_sessions").replace("{}", &space.name);
         let (machine, root) = (space.machine.clone(), space.root.clone());
+        // What a local workspace's header dot says, of the rows under it.
+        let dot = {
+            let tones = || inside.sessions.iter().filter_map(|s| s.status.as_ref());
+            let shells = || {
+                inside
+                    .open
+                    .iter()
+                    .filter_map(|(pane, _)| self.panes.get(pane))
+            };
+            SpaceEntry {
+                index: 0,
+                name: SharedString::default(),
+                mark: Mark::machine(&space),
+                current: false,
+                activity: crate::features::palette::Activity {
+                    working: tones()
+                        .filter(|s| s.tone == machines::Tone::Working)
+                        .count()
+                        + shells().filter(|pane| pane.running).count(),
+                    needs_you: tones()
+                        .filter(|s| s.tone == machines::Tone::Waiting)
+                        .count()
+                        + shells().filter(|pane| pane.needs_you).count(),
+                },
+                tabs: 0,
+            }
+            .dot(cx)
+        };
         let row =
             h_flex()
                 .id(SharedString::from(format!("machine-workspace-{ix}-{w}")))
@@ -955,6 +990,16 @@ impl Workspace {
                                 .child(space.name.clone()),
                         )
                     }
+                })
+                .when_some(dot, |d, (color, _)| {
+                    d.child(
+                        div()
+                            .debug_selector(move || format!("machine-workspace-dot-{ix}-{w}"))
+                            .size(rems(6. / 16.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(color),
+                    )
                 })
                 .child(
                     div()
@@ -3899,5 +3944,75 @@ mod tests {
             let session = ws.panes[&pane].session.as_ref().unwrap().read(cx);
             assert_eq!(session.served(), Some("mine"));
         });
+    }
+
+    // ── Folder groups and the workspace header ───────────────────────────
+
+    #[gpui_kit::test]
+    fn folding_a_folder_group_is_saved(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, "fold-save", two_folders());
+        draw(&mut cx);
+        let folder = center(&mut cx, "machine-folder-0-0");
+        press(&mut cx, folder, gpui_kit::MouseButton::Left, 1);
+        workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(
+                ws.snapshot(cx).closed_machine_folders,
+                [format!("{}\u{1}/srv/a", saved.fingerprint)]
+            );
+        });
+    }
+
+    fn pick_add_as_workspace(
+        open: &'static str,
+        button: gpui_kit::MouseButton,
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, open, two_folders());
+        draw(&mut cx);
+        let row = center(&mut cx, "machine-folder-0-0");
+        cx.simulate_mouse_move(row, None, gpui_kit::Modifiers::none());
+        draw(&mut cx);
+        let at = center(&mut cx, open);
+        press(&mut cx, at, button, 1);
+        cx.simulate_keystrokes("down enter");
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert!(
+                ws.machine_spaces
+                    .find(&saved.fingerprint, "/srv/a")
+                    .is_some()
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn right_click_on_a_folder_group_adds_it_as_a_workspace(cx: &mut TestAppContext) {
+        pick_add_as_workspace("machine-folder-0-0", gpui_kit::MouseButton::Right, cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_groups_menu_button_adds_it_as_a_workspace(cx: &mut TestAppContext) {
+        pick_add_as_workspace("machine-folder-menu-0-0", gpui_kit::MouseButton::Left, cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_machine_workspace_header_shows_its_agents_activity(cx: &mut TestAppContext) {
+        let sessions = vec![
+            SessionInfo {
+                activity: Some(pi_rpc::remote::relay::Activity::Working),
+                ..listed("busy", Some("/srv/busy"))
+            },
+            listed("idle", Some("/srv/idle")),
+        ];
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, "dot", sessions);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/busy", cx);
+                ws.add_machine_space(&saved.fingerprint, "/srv/idle", cx);
+            })
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("machine-workspace-dot-0-0").is_some());
+        assert!(cx.debug_bounds("machine-workspace-dot-0-1").is_none());
     }
 }

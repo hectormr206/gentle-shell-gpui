@@ -10,6 +10,7 @@
 //! whose folder holds its own (`remote_machines::place_sessions`), where
 //! opening it gives a tab attached to it and its × stops it.
 
+use super::super::session_menu::GroupRow;
 use super::UnderMachine;
 use super::machine_spaces::MachineList;
 use super::parts::{INDENT, ROW, RowChrome};
@@ -329,15 +330,24 @@ impl Workspace {
                     let path = &group.folder.path;
                     self.machine_plus(id, &saved.fingerprint, path, Some(among), cx)
                 });
-                guide = guide.child(self.remote_folder_row(
-                    key,
-                    &group.folder,
-                    count,
-                    folder_open,
-                    tone,
-                    plus,
-                    cx,
-                ));
+                let menu = GroupRow::Folder {
+                    machine: saved.fingerprint.clone(),
+                    path: group.folder.path.clone(),
+                    connected: connection == MachineState::Connected,
+                };
+                guide = guide.child(
+                    self.remote_folder_row(
+                        key,
+                        &group.folder,
+                        count,
+                        folder_open,
+                        tone,
+                        plus,
+                        (format!("machine-folder-menu-{ix}-{n}"), menu),
+                        cx,
+                    )
+                    .debug_selector(move || format!("machine-folder-{ix}-{n}")),
+                );
                 if !folder_open {
                     continue;
                 }
@@ -622,9 +632,13 @@ impl Workspace {
         open: bool,
         tone: Option<Tone>,
         plus: Option<Stateful<Div>>,
+        (menu_id, menu): (String, GroupRow),
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let tip: SharedString = folder.path.clone().into();
+        let menu_tip: SharedString = language::text(cx, "workspace.group.menu").into();
+        let hover: SharedString = format!("sidebar-remote-folder-{key}").into();
+        let (right_menu, button_menu) = (menu.clone(), menu);
         let toggle = key.clone();
         // Folded, its sessions' most urgent state stays visible on the row.
         let indicator = match tone.filter(|_| !open) {
@@ -635,7 +649,8 @@ impl Workspace {
             Some(Tone::Quiet) | None => None,
         };
         h_flex()
-            .id(SharedString::from(format!("sidebar-remote-folder-{key}")))
+            .id(hover.clone())
+            .group(hover.clone())
             .flex_none()
             .w_full()
             .h(rems(ROW / 16.))
@@ -652,8 +667,16 @@ impl Workspace {
                 if !this.remote_closed.remove(&toggle) {
                     this.remote_closed.insert(toggle.clone());
                 }
+                this.schedule_save(cx);
                 cx.notify();
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_group_menu(right_menu.clone(), event.position, window, cx);
+                }),
+            )
             .child(
                 Icon::new(if open {
                     IconName::ChevronDown
@@ -683,6 +706,38 @@ impl Workspace {
                     .child(sessions.to_string()),
             )
             .children(plus)
+            // A project group's "…".
+            .child({
+                let selector = menu_id.clone();
+                h_flex()
+                    .id(SharedString::from(menu_id))
+                    .role(Role::Button)
+                    .aria_label(menu_tip.clone())
+                    .debug_selector(move || selector.clone())
+                    .flex_none()
+                    .size(rems(22. / 16.))
+                    .justify_center()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .invisible()
+                    .group_hover(hover, |s| s.visible())
+                    .hover(|d| d.bg(ui::surface_hover()))
+                    .child(
+                        Icon::new(IconName::Ellipsis)
+                            .xsmall()
+                            .text_color(ui::muted()),
+                    )
+                    .tooltip(move |window, cx| ui::tooltip(menu_tip.clone()).build(window, cx))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_group_menu(button_menu.clone(), event.position, window, cx);
+                        }),
+                    )
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .test_support()
+            })
     }
 
     /// One of this machine's detached sessions as a row.

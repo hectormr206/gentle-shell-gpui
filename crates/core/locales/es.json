@@ -2432,6 +2432,7 @@
   "workspace.machines.new_session_on": "Nueva sesión en {}…",
   "workspace.machines.not_connected": "{} no está conectada ahora mismo.",
   "workspace.machines.end_session": "Terminar sesión",
+  "workspace.machines.folder_add_workspace": "Agregar como workspace",
   "workspace.machines.session_shown": "{} · se muestra en una pestaña",
   "workspace.machines.session_open": "{}\nÁbrela como pestaña; su agente sigue ejecutándose allí",
   "workspace.machines.session_end": "Terminar \"{title}\" en {machine}: su agente se detiene",

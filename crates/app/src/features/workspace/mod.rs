@@ -938,7 +938,7 @@ impl Workspace {
             leader: None,
             selected_machine: None,
             tab_remote_roots: HashMap::new(),
-            remote_closed: Default::default(),
+            remote_closed: saved.closed_machine_folders.into_iter().collect(),
             which_key: None,
             tab_list: sidebars::TabList::new(cx),
             closed: Vec::new(),

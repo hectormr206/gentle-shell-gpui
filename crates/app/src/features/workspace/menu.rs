@@ -2,6 +2,7 @@
 //! workspace, so their open state can suppress tooltips and hide native web
 //! views under them.
 
+use super::session_menu::{Availability, GroupAction, GroupRow};
 use super::tab_panel::{MultiTabMenu, TabMenu, keyed_menu_item};
 use super::*;
 use crate::shared::language;
@@ -868,67 +869,117 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_group_menu(GroupRow::Project(name), position, window, cx);
+    }
+
+    /// A group header's menu: the project group's lines, each row kind
+    /// keeping the ones that apply to it ([`GroupRow::availability`]).
+    pub(super) fn open_group_menu(
+        &mut self,
+        row: GroupRow,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = match &row {
+            GroupRow::Project(name) => name.clone(),
+            GroupRow::Folder { path, .. } => path.clone(),
+        };
         let weak = cx.entity().downgrade();
         self.open_owned_menu(
             "project-menu",
             position,
             move |menu, window, cx| {
-                let (rename, badge, add, ungroup) =
-                    (weak.clone(), weak.clone(), weak.clone(), weak.clone());
-                let (n1, n2, n3, n4) = (name.clone(), name.clone(), name.clone(), name.clone());
-                menu.min_w(rems(220. / 16.).to_pixels(window.rem_size()))
-                    .item(
-                        PopupMenuItem::new(language::text(cx, "workspace.group.rename"))
-                            .icon(Icon::new(IconName::Pencil))
-                            .on_click(move |_, window, cx| {
-                                let name = n1.clone();
-                                let _ = rename.update(cx, |this, cx| {
-                                    this.start_group_rename(name, window, cx)
-                                });
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new(language::text(cx, "workspace.group.badge"))
-                            .icon(Icon::new(IconName::Palette))
-                            .on_click(move |_, window, cx| {
-                                let name = n2.clone();
-                                let _ = badge.update(cx, |this, cx| {
-                                    if let Some(position) =
-                                        this.open_menu.as_ref().map(|m| m.position)
-                                    {
-                                        this.open_badge_picker(
-                                            super::badge::BadgeTarget::Group(name),
-                                            position,
-                                            window,
-                                            cx,
-                                        )
-                                    }
-                                });
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new(language::text(cx, "workspace.group.new_workspace"))
+                let mut menu = menu.min_w(rems(220. / 16.).to_pixels(window.rem_size()));
+                for (ix, &action) in GroupAction::ALL.iter().enumerate() {
+                    let availability = row.availability(action);
+                    if availability == Availability::Hidden {
+                        continue;
+                    }
+                    // Ungrouping sits apart from the rest.
+                    if action == GroupAction::Ungroup && ix > 0 {
+                        menu = menu.separator();
+                    }
+                    let (rename, badge, add, ungroup) =
+                        (weak.clone(), weak.clone(), weak.clone(), weak.clone());
+                    let (n1, n2, n3, n4) = (name.clone(), name.clone(), name.clone(), name.clone());
+                    let item = match action {
+                        GroupAction::Rename => {
+                            PopupMenuItem::new(language::text(cx, "workspace.group.rename"))
+                                .icon(Icon::new(IconName::Pencil))
+                                .on_click(move |_, window, cx| {
+                                    let name = n1.clone();
+                                    let _ = rename.update(cx, |this, cx| {
+                                        this.start_group_rename(name, window, cx)
+                                    });
+                                })
+                        }
+                        GroupAction::Badge => {
+                            PopupMenuItem::new(language::text(cx, "workspace.group.badge"))
+                                .icon(Icon::new(IconName::Palette))
+                                .on_click(move |_, window, cx| {
+                                    let name = n2.clone();
+                                    let _ = badge.update(cx, |this, cx| {
+                                        if let Some(position) =
+                                            this.open_menu.as_ref().map(|m| m.position)
+                                        {
+                                            this.open_badge_picker(
+                                                super::badge::BadgeTarget::Group(name),
+                                                position,
+                                                window,
+                                                cx,
+                                            )
+                                        }
+                                    });
+                                })
+                        }
+                        GroupAction::NewWorkspace => {
+                            PopupMenuItem::new(language::text(cx, "workspace.group.new_workspace"))
+                                .icon(Icon::new(IconName::FolderPlus))
+                                .on_click(move |_, window, cx| {
+                                    let name = n3.clone();
+                                    let _ = add.update(cx, |this, cx| {
+                                        this.close_menu(window, cx);
+                                        this.add_workspace_to_group(name, window, cx)
+                                    });
+                                })
+                        }
+                        GroupAction::Ungroup => {
+                            PopupMenuItem::new(language::text(cx, "workspace.group.ungroup"))
+                                .icon(Icon::new(IconName::FolderOpen))
+                                .on_click(move |_, window, cx| {
+                                    let name = n4.clone();
+                                    let _ = ungroup.update(cx, |this, cx| {
+                                        this.close_menu(window, cx);
+                                        this.ungroup_project(&name, cx)
+                                    });
+                                })
+                        }
+                    };
+                    let item = item.disabled(availability == Availability::Disabled);
+                    // A folder's row has no group: it adds the folder instead.
+                    let item = match &row {
+                        GroupRow::Project(_) => item,
+                        GroupRow::Folder { machine, path, .. } => {
+                            let (weak, machine, path) =
+                                (weak.clone(), machine.clone(), path.clone());
+                            PopupMenuItem::new(language::text(
+                                cx,
+                                "workspace.machines.folder_add_workspace",
+                            ))
                             .icon(Icon::new(IconName::FolderPlus))
+                            .disabled(availability == Availability::Disabled)
                             .on_click(move |_, window, cx| {
-                                let name = n3.clone();
-                                let _ = add.update(cx, |this, cx| {
+                                let _ = weak.update(cx, |this, cx| {
                                     this.close_menu(window, cx);
-                                    this.add_workspace_to_group(name, window, cx)
+                                    this.picked_machine_space(&machine, &path, window, cx)
                                 });
-                            }),
-                    )
-                    .separator()
-                    .item(
-                        PopupMenuItem::new(language::text(cx, "workspace.group.ungroup"))
-                            .icon(Icon::new(IconName::FolderOpen))
-                            .on_click(move |_, window, cx| {
-                                let name = n4.clone();
-                                let _ = ungroup.update(cx, |this, cx| {
-                                    this.close_menu(window, cx);
-                                    this.ungroup_project(&name, cx)
-                                });
-                            }),
-                    )
+                            })
+                        }
+                    };
+                    menu = menu.item(item);
+                }
+                menu
             },
             window,
             cx,
