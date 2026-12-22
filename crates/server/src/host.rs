@@ -924,7 +924,7 @@ fn note_background(background: &mut std::collections::BTreeSet<String>, details:
             format!("agent:{id}"),
             matches!(
                 status,
-                "running" | "queued" | "starting" | "started" | "pending"
+                "running" | "queued" | "starting" | "started" | "pending" | "waiting"
             ),
         )
     } else if let Some(job) = details.get("gentleJobs") {
@@ -4999,6 +4999,8 @@ mod tests {
             let message = json!({"gentleAgents": {"taskId": "t1", "kind": kind}});
             assert!(!note_background(&mut background, &message), "{kind}");
         }
+        // So does one waiting for an answer.
+        assert!(!note_background(&mut background, &agent("waiting")));
         assert!(!background.is_empty());
     }
 
