@@ -669,6 +669,8 @@ struct Session {
     /// Subagents and background jobs it started that still run (`agent:` or
     /// `job:` and their id): it works on while they do, its turn over.
     background: std::collections::BTreeSet<String>,
+    /// The subagent each `subagent_cancel` call under way stops, by call.
+    cancels: HashMap<String, String>,
     /// Why the agent stopped on its own, failing. The session stays listed
     /// with it until a client closes it.
     ended: Option<String>,
@@ -942,13 +944,29 @@ fn note_background(background: &mut std::collections::BTreeSet<String>, details:
     }
 }
 
-/// Drop from `background` the subagent a `subagent_cancel` call stops: its
-/// result names none, and a cancelled one sends no notice. Whether it changed.
-fn note_cancel(background: &mut std::collections::BTreeSet<String>, call: &Value) -> bool {
-    call["toolName"] == "subagent_cancel"
-        && call["args"]["task_id"]
-            .as_str()
-            .is_some_and(|id| background.remove(&format!("agent:{id}")))
+/// Drop from `background` the subagent a `subagent_cancel` call stopped: its
+/// result names none, and a cancelled one sends no notice. Only the call's
+/// start names it, and a call may start and never run, so `cancels` keeps the
+/// task by call until the call ends. Whether it changed.
+fn note_cancel(
+    background: &mut std::collections::BTreeSet<String>,
+    cancels: &mut HashMap<String, String>,
+    event: &Value,
+) -> bool {
+    let Some(call) = event["toolCallId"].as_str() else {
+        return false;
+    };
+    if event["type"] == "tool_execution_start" {
+        if event["toolName"] == "subagent_cancel"
+            && let Some(task) = event["args"]["task_id"].as_str()
+        {
+            cancels.insert(call.into(), format!("agent:{task}"));
+        }
+        return false;
+    }
+    cancels
+        .remove(call)
+        .is_some_and(|task| event["isError"] != true && background.remove(&task))
 }
 
 /// Drop from `background` the subagents a desktop `agents_update` lists as
@@ -1458,6 +1476,7 @@ impl Server {
             questions: Vec::new(),
             running: false,
             background: Default::default(),
+            cancels: Default::default(),
             ended: None,
             stderr_tail: StderrTail::new(),
             exit_code: None,
@@ -3847,6 +3866,7 @@ impl Server {
                 questions: Vec::new(),
                 running: false,
                 background: Default::default(),
+                cancels: Default::default(),
                 ended: None,
                 stderr_tail: StderrTail::new(),
                 exit_code: None,
@@ -4068,8 +4088,12 @@ impl Server {
                                 // working.
                                 session.restored = false;
                             }
-                            Some("tool_execution_start")
-                                if note_cancel(&mut session.background, &event) => {}
+                            Some("tool_execution_start" | "tool_execution_end")
+                                if note_cancel(
+                                    &mut session.background,
+                                    &mut session.cancels,
+                                    &event,
+                                ) => {}
                             // A subagent or job it started, or one ending:
                             // its tool's result, then its notice.
                             Some("tool_execution_end")
@@ -4168,6 +4192,7 @@ impl Server {
                 session.work = Work::default();
                 session.running = false;
                 session.background.clear();
+                session.cancels.clear();
                 session.questions.clear();
                 state.refresh(id);
             }
