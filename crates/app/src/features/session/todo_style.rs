@@ -68,6 +68,11 @@ pub(crate) fn set_test_toasts(on: bool, cx: &mut App) {
     update(cx, |c| c.toasts = on);
 }
 
+#[cfg(test)]
+pub(crate) fn set_test_tab_progress(on: bool, cx: &mut App) {
+    update(cx, |c| c.tab_progress = on);
+}
+
 pub fn set_style(style: TodoStyle, cx: &mut App) {
     update(cx, |c| c.style = style);
     save(STYLE_KEY, style.to_json());

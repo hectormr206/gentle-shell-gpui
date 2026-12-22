@@ -60,6 +60,8 @@ pub(in super::super) struct TabList {
     anchor: Rc<RefCell<Vec<Anchor>>>,
     /// A tab was opened from the keyboard: scroll the horizontal strip to it.
     reveal_strip: Rc<Cell<bool>>,
+    /// The rows under the machines, as last drawn: browsed after the tabs.
+    pub(super) machine_rows: RefCell<Vec<super::machines::MachineRow>>,
 }
 
 /// The lists that draw tab rows and can keep one in place.
@@ -104,6 +106,7 @@ impl TabList {
             rows: Default::default(),
             anchor: Default::default(),
             reveal_strip: Default::default(),
+            machine_rows: Default::default(),
         }
     }
 
@@ -153,9 +156,9 @@ impl Workspace {
         }
         let back = window.focused(cx);
         self.tab_list.browsing = Some((None, back));
-        let tabs = self.listed_tabs(cx);
-        let start = tabs.iter().find(|tab| tab.shown).or(tabs.first());
-        self.highlight_tab(start.map(|tab| tab.id), cx);
+        let rows = self.browsed_rows(cx);
+        let start = rows.iter().find(|row| row.1).or(rows.first());
+        self.highlight_tab(start.map(|row| row.0), cx);
         self.tab_list.focus.focus(window, cx);
     }
 
@@ -168,6 +171,17 @@ impl Workspace {
             .copied()
             .filter(|space| searching || self.sidebar_space_listed(*space))
             .flat_map(|space| self.accordion_tabs(space, cx))
+            .collect()
+    }
+
+    /// The rows the highlight walks, in the order drawn, each with whether
+    /// it is shown: the tabs, then the rows under the machines.
+    fn browsed_rows(&self, cx: &App) -> Vec<(usize, bool)> {
+        let tabs = self.listed_tabs(cx);
+        let machines = self.tab_list.machine_rows.borrow();
+        tabs.iter()
+            .map(|tab| (tab.id, tab.shown))
+            .chain(machines.iter().map(|row| (row.id, row.shown)))
             .collect()
     }
 
@@ -208,13 +222,10 @@ impl Workspace {
         step: impl Fn(Option<usize>, usize) -> usize,
         cx: &mut Context<Self>,
     ) {
-        let tabs = self.listed_tabs(cx);
+        let rows = self.browsed_rows(cx);
         let at = self.tab_list.highlighted();
-        let at = tabs.iter().position(|tab| Some(tab.id) == at);
-        let next = tabs
-            .len()
-            .checked_sub(1)
-            .map(|last| tabs[step(at, last)].id);
+        let at = rows.iter().position(|row| Some(row.0) == at);
+        let next = rows.len().checked_sub(1).map(|last| rows[step(at, last)].0);
         self.highlight_tab(next, cx);
     }
 
@@ -225,6 +236,16 @@ impl Workspace {
             .into_iter()
             .find(|tab| Some(tab.id) == at)
         else {
+            let row = self
+                .tab_list
+                .machine_rows
+                .borrow()
+                .iter()
+                .find_map(|row| (Some(row.id) == at).then(|| row.target.clone()));
+            if let Some(target) = row {
+                self.tab_list.browsing = None;
+                self.open_machine_row(&target, window, cx);
+            }
             return;
         };
         self.tab_list.browsing = None;
@@ -492,13 +513,15 @@ impl Workspace {
     pub(super) fn reveal_highlight(&self, space: usize) -> impl IntoElement {
         let (scroll, reveal) = (self.tab_list.scroll.clone(), self.tab_list.reveal.clone());
         let group = self.tab_list.group_scroll(space);
+        // A row under a machine has no workspace list of its own.
+        let own = space != usize::MAX;
         canvas(
             move |mut row, window, _| {
                 if !reveal.take() {
                     return;
                 }
                 let mut moved = false;
-                for list in [&group, &scroll] {
+                for list in own.then_some(&group).into_iter().chain([&scroll]) {
                     let Some(by) = reveal_by(row, list.bounds()) else {
                         continue;
                     };

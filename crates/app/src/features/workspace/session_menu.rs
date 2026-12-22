@@ -2,9 +2,9 @@
 //! actions, so a row kind can't miss one added to it. The builder is
 //! `Workspace::tab_actions_menu`, in `tab_panel`.
 
+use super::sidebars::MachineTarget;
 use super::tab_panel::TabMenu;
 use super::*;
-use crate::features::remote::{self, SessionRef};
 
 /// Declares the actions and [`SessionRowAction::ALL`] from one list, so none
 /// can be left out of the menu. Declaration order is menu order.
@@ -66,17 +66,28 @@ pub(super) enum Entry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OnListed {
     OpenFirst,
-    EndSession,
+    End,
+    Disabled,
     Hidden,
 }
 
 impl OnListed {
-    fn of(action: SessionRowAction) -> Self {
+    fn of(action: SessionRowAction, target: &MachineTarget) -> Self {
+        use MachineTarget::{Session, Shell};
         use SessionRowAction as A;
         match action {
-            A::Pin | A::Rename => Self::OpenFirst,
+            A::Pin => match target {
+                Session(_) | Shell { pane: Some(_), .. } => Self::OpenFirst,
+                // Attaching a shell answers later: pin it once it is open.
+                Shell { pane: None, .. } => Self::Disabled,
+            },
+            A::Rename => match target {
+                Session(_) => Self::OpenFirst,
+                // A terminal isn't renamed, as its tab isn't.
+                Shell { .. } => Self::Disabled,
+            },
             // Nothing to open first: closing it ends it.
-            A::Close => Self::EndSession,
+            A::Close => Self::End,
             // The row keeps its machine's order: moving a tab wouldn't move it.
             A::MoveUp | A::MoveDown => Self::Hidden,
             // It already runs with no tab.
@@ -97,14 +108,14 @@ pub(super) enum SessionRow {
 /// The session a remote row shows.
 #[derive(Clone)]
 pub(super) struct RemoteRow {
-    pub at: SessionRef,
+    pub target: MachineTarget,
     /// Its agent is at work or waiting for an answer.
     pub working: bool,
 }
 
 impl SessionRow {
     pub(super) fn availability(&self, action: SessionRowAction) -> Availability {
-        use Availability::{Enabled, Hidden};
+        use Availability::{Disabled, Enabled, Hidden};
         use SessionRowAction as A;
         match self {
             Self::Tab(tab) => match action {
@@ -119,8 +130,9 @@ impl SessionRow {
                 A::LeaveRunning => Enabled,
                 A::Close => Enabled,
             },
-            Self::Listed(_) => match OnListed::of(action) {
-                OnListed::OpenFirst | OnListed::EndSession => Enabled,
+            Self::Listed(row) => match OnListed::of(action, &row.target) {
+                OnListed::OpenFirst | OnListed::End => Enabled,
+                OnListed::Disabled => Disabled,
                 OnListed::Hidden => Hidden,
             },
         }
@@ -130,7 +142,11 @@ impl SessionRow {
     pub(super) fn close_text(&self) -> &'static str {
         match self {
             Self::Tab(_) => "workspace.tabs.close",
-            Self::Listed(_) => "workspace.machines.end_session",
+            Self::Listed(RemoteRow {
+                target: MachineTarget::Session(_),
+                ..
+            }) => "workspace.machines.end_session",
+            Self::Listed(_) => "terminal.relay.end",
         }
     }
 
@@ -175,38 +191,42 @@ impl Workspace {
                     A::Close => self.close_tab_by_id(id, window, cx),
                 }
             }
-            SessionRow::Listed(remote) => match OnListed::of(action) {
+            SessionRow::Listed(remote) => match OnListed::of(action, &remote.target) {
                 OnListed::OpenFirst => {
-                    self.open_then(remote.at.clone(), action, window, cx);
+                    self.open_then(&remote.target, action, window, cx);
                 }
-                OnListed::EndSession => {
-                    self.close_session_row(remote.at.clone(), remote.working, window, cx)
-                }
-                OnListed::Hidden => {}
+                OnListed::End => match &remote.target {
+                    MachineTarget::Session(at) => {
+                        self.close_session_row(at.clone(), remote.working, window, cx)
+                    }
+                    shell @ MachineTarget::Shell { .. } => self.end_shell(shell, window, cx),
+                },
+                OnListed::Disabled | OnListed::Hidden => {}
             },
         }
     }
 
-    /// Open session `at`, then do `action` as its tab's row would.
+    /// Open what `target` shows, then do `action` as its tab's row would.
     fn open_then(
         &mut self,
-        at: SessionRef,
+        target: &MachineTarget,
         action: SessionRowAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.on_open_remote_session(&remote::OpenSession(at.clone()), window, cx);
-        let Some((space, index)) = self
-            .remote_session_pane(&at.machine, &at.session, cx)
-            .and_then(|pane| self.pane_location(pane))
-        else {
+        self.open_machine_row(target, window, cx);
+        let pane = match target {
+            MachineTarget::Session(at) => self.remote_session_pane(&at.machine, &at.session, cx),
+            MachineTarget::Shell { pane, .. } => *pane,
+        };
+        let Some((space, index)) = pane.and_then(|pane| self.pane_location(pane)) else {
             return;
         };
         let tab = &self.spaces[space].tabs[index];
         let row = SessionRow::Tab(TabMenu {
             space,
             id: tab.id,
-            can_rename: true,
+            can_rename: matches!(target, MachineTarget::Session(_)),
             pinned: tab.pinned,
             can_up: false,
             can_down: false,
@@ -219,16 +239,16 @@ impl Workspace {
         });
     }
 
-    /// Right-click on a machine's session row with no tab of its own.
+    /// Right-click on a machine's row with no tab of its own.
     pub(super) fn open_session_menu(
         &mut self,
-        at: SessionRef,
+        target: MachineTarget,
         working: bool,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let row = SessionRow::Listed(RemoteRow { at, working });
+        let row = SessionRow::Listed(RemoteRow { target, working });
         let weak = cx.entity().downgrade();
         self.open_owned_menu(
             "tab-menu",
@@ -242,16 +262,17 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, RemoteRow, SessionRef, SessionRow, SessionRowAction as A, TabMenu};
+    use super::{Entry, MachineTarget, RemoteRow, SessionRow, SessionRowAction as A, TabMenu};
+    use crate::features::remote::SessionRef;
 
     fn remote() -> RemoteRow {
         RemoteRow {
-            at: SessionRef {
+            target: MachineTarget::Session(SessionRef {
                 machine: "key".into(),
                 machine_name: "box".into(),
                 session: "s".into(),
                 title: "s".into(),
-            },
+            }),
             working: false,
         }
     }
@@ -267,6 +288,29 @@ mod tests {
             compact,
             on_server,
         })
+    }
+
+    #[test]
+    fn a_listed_terminal_only_ends() {
+        use Entry::{Item, Separator};
+        let row = SessionRow::Listed(RemoteRow {
+            target: MachineTarget::Shell {
+                machine: "key".into(),
+                id: "t".into(),
+                pane: None,
+            },
+            working: false,
+        });
+        assert_eq!(
+            row.entries(),
+            [
+                Item(A::Pin, false),
+                Item(A::Rename, false),
+                Separator,
+                Item(A::Close, true)
+            ]
+        );
+        assert_eq!(row.close_text(), "terminal.relay.end");
     }
 
     #[test]

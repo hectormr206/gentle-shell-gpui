@@ -25,6 +25,8 @@ pub(super) struct RowChrome {
     pub close_selector: String,
     pub close_tip: SharedString,
     pub close: RowClose,
+    /// The × shows without the pointer on the row, as a shell's always has.
+    pub close_always: bool,
 }
 
 impl Workspace {
@@ -184,14 +186,27 @@ impl Workspace {
             tab.title
         )
         .into();
+        // A shell under its machine keeps its ×'s name: it ends the shell.
+        let shell = matches!(
+            &tab.under_machine,
+            Some(super::UnderMachine {
+                item: crate::features::workspaces::MachineItem::Terminal(_),
+                ..
+            })
+        );
         let chrome = RowChrome {
             id: SharedString::from(format!("sidebar-tab-{}-{}", tab.space, tab.index)).into(),
             tip: tab.tooltip(cx),
             icon: Self::tab_icon(tab),
             close_id: ("sidebar-close-tab", id).into(),
-            close_selector: format!("sidebar-close-tab-{}-{}", tab.space, tab.index),
+            close_selector: if shell {
+                "close-relay-terminal".into()
+            } else {
+                format!("sidebar-close-tab-{}-{}", tab.space, tab.index)
+            },
             close_tip,
             close: Box::new(move |this, window, cx| this.close_tab_by_id(id, window, cx)),
+            close_always: shell,
         };
         let row = self.row_chrome(tab, indent, chrome, cx);
         self.tab_row_behavior(row, tab, cx)
@@ -213,6 +228,7 @@ impl Workspace {
             close_selector,
             close_tip,
             close,
+            close_always,
         } = chrome;
         let selected = self.is_tab_selected(tab.space, tab.id);
         h_flex()
@@ -243,8 +259,10 @@ impl Workspace {
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
             .when(tab.shown, |d| {
+                let id = tab.id;
                 d.child(
                     div()
+                        .debug_selector(move || format!("sidebar-tab-active-{id}"))
                         .absolute()
                         .left_0()
                         .top(rems(6. / 16.))
@@ -270,16 +288,22 @@ impl Workspace {
                     .as_ref()
                     .filter(|_| crate::features::session::todo_style::tab_progress(cx)),
                 |d, brief| {
-                    d.child(crate::features::workspace::view::tab_todo_ring(
-                        ("sidebar-tab-todo", tab.id),
-                        brief,
-                        13.,
-                    ))
+                    let id = tab.id;
+                    d.child(
+                        crate::features::workspace::view::tab_todo_ring(
+                            ("sidebar-tab-todo", tab.id),
+                            brief,
+                            13.,
+                        )
+                        .debug_selector(move || format!("sidebar-tab-todo-{id}")),
+                    )
                 },
             )
             .when(tab.panes > 1, |d| {
+                let id = tab.id;
                 d.child(
                     div()
+                        .debug_selector(move || format!("sidebar-tab-panes-{id}"))
                         .flex_none()
                         .font_family(ui::mono())
                         .text_size(ui::code_rems(ui::SIDEBAR_METADATA_SIZE))
@@ -301,7 +325,7 @@ impl Workspace {
                     .rounded_md()
                     .text_color(ui::faint())
                     // Reserve the same space in every row, even before hover.
-                    .when(!tab.shown, |d| {
+                    .when(!tab.shown && !close_always, |d| {
                         d.invisible().group_hover("sidebar-tab", |s| s.visible())
                     })
                     // No `.occlude()`: it would stop the row from counting as
@@ -389,6 +413,7 @@ impl Workspace {
                             .text_color(ui::fg())
                             .child(title),
                     )
+                    .debug_selector(move || format!("sidebar-split-{tab_id}-{index}"))
                     .children(expanded_agent_status(
                         running,
                         needs_you,

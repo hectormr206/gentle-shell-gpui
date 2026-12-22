@@ -20,6 +20,7 @@ mod parts;
 pub use keys::bind_keys;
 pub(super) use keys::{TabList, TabListKind};
 pub(super) use machine_spaces::MachineSpaces;
+pub(super) use machines::MachineTarget;
 
 /// How far right of a rail tile's left edge its floating rename field
 /// starts, so it begins in the middle of the gap between the rail and the
@@ -80,9 +81,16 @@ pub(super) struct TabEntry {
     pub panes: usize,
     /// Its agent's task list (drawn while Progress on tab is on).
     pub todo: Option<crate::features::session::TodoBrief>,
-    /// The session this row lists under its machine: the row drags as that
+    /// What this row lists under its machine: the row drags as that
     /// machine's item and keeps the machine's order.
-    pub under_machine: Option<crate::features::remote::SessionRef>,
+    pub under_machine: Option<UnderMachine>,
+}
+
+/// The machine (its key) and the session or shell a row under it shows.
+#[derive(Clone)]
+pub(super) struct UnderMachine {
+    pub machine: String,
+    pub item: crate::features::workspaces::MachineItem,
 }
 
 impl TabEntry {
@@ -642,10 +650,33 @@ impl Workspace {
             .role(Role::Tab)
             .aria_label(tab.title.clone())
             .aria_selected(tab.shown)
-            .debug_selector(|| format!("sidebar-tab-{space}-{index}"))
+            .debug_selector({
+                // A row under a machine is another place than a workspace's.
+                let kind = if tab.under_machine.is_some() {
+                    "machine-tab"
+                } else {
+                    "tab"
+                };
+                move || format!("sidebar-{kind}-{space}-{index}")
+            })
             .cursor_pointer()
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                this.open_sidebar_tab(space, index, event, window, cx)
+            .on_click(cx.listener({
+                // A shell's row under its machine attaches it again.
+                let shell = tab.pane.filter(|_| {
+                    matches!(
+                        &tab.under_machine,
+                        Some(UnderMachine {
+                            item: crate::features::workspaces::MachineItem::Terminal(_),
+                            ..
+                        })
+                    )
+                });
+                move |this, event: &ClickEvent, window, cx| match shell {
+                    Some(pane) if !event.modifiers().modified() => {
+                        this.click_open_shell(pane, window, cx)
+                    }
+                    _ => this.open_sidebar_tab(space, index, event, window, cx),
+                }
             }));
         let tabs = &self.spaces[space].tabs;
         let actions = TabMenu {
@@ -669,10 +700,10 @@ impl Workspace {
             }),
         );
         let row = match &tab.under_machine {
-            Some(at) => Self::drag_machine_item(
+            Some(under) => Self::drag_machine_item(
                 row,
-                at.machine.clone(),
-                crate::features::workspaces::MachineItem::Session(at.session.clone()),
+                under.machine.clone(),
+                under.item.clone(),
                 tab.title.clone(),
             ),
             None => row.on_drag(

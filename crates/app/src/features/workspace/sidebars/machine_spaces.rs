@@ -3713,4 +3713,191 @@ mod tests {
             assert_eq!(ws.spaces[0].tabs.last().unwrap().state.len(), 1);
         });
     }
+
+    // ── Terminals, split tabs and the keyboard ───────────────────────────
+
+    fn selector(name: String) -> &'static str {
+        name.leak()
+    }
+
+    #[gpui_kit::test]
+    fn an_open_split_session_row_shows_its_count_ring_bar_and_panes(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, "extras", two_sessions());
+        let _agent = open_played(&workspace, &saved, "second", &mut cx);
+        let id = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let agent = ws.focused_pane().unwrap();
+                ws.split(
+                    crate::shared::pane::SplitAxis::Horizontal,
+                    Some((
+                        crate::shared::pane::PaneKind::Terminal,
+                        std::env::temp_dir(),
+                    )),
+                    false,
+                    window,
+                    cx,
+                );
+                ws.focus_pane(agent, window, cx);
+                crate::features::session::todo_style::set_test_tab_progress(true, cx);
+                let view = ws.panes[&agent].session.clone().unwrap();
+                view.update(cx, |view, cx| {
+                    let task = gentle_core::tools::TodoTask {
+                        title: "one".into(),
+                        status: "done".into(),
+                        note: None,
+                    };
+                    view.apply_todo(vec![task], cx);
+                });
+                ws.refresh_titles(cx);
+                cx.notify();
+                ws.spaces[0].tabs[ws.spaces[0].active].id
+            })
+        });
+        draw(&mut cx);
+        for name in [
+            format!("sidebar-tab-panes-{id}"),
+            format!("sidebar-tab-todo-{id}"),
+            format!("sidebar-tab-active-{id}"),
+            format!("sidebar-split-{id}-0"),
+            format!("sidebar-split-{id}-1"),
+        ] {
+            let name = selector(name);
+            assert!(cx.debug_bounds(name).is_some(), "no {name}");
+        }
+    }
+
+    fn browse(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        draw(cx);
+        cx.update(|window, cx| {
+            crate::features::workspace::sidebars::bind_keys(cx);
+            workspace.update(cx, |ws, cx| {
+                ws.on_browse_tabs(&crate::features::workspace::BrowseTabs, window, cx)
+            })
+        });
+        draw(cx);
+    }
+
+    fn two_folders() -> Vec<SessionInfo> {
+        vec![
+            listed("first", Some("/srv/a")),
+            listed("second", Some("/srv/b")),
+        ]
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_walks_machine_rows_and_opens_one(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _box) = served(cx, "keys", two_folders());
+        browse(&workspace, &mut cx);
+        cx.simulate_keystrokes("down enter");
+        draw(&mut cx);
+        assert_eq!(followed(&workspace, &mut cx), ["second"]);
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_skips_folded_rows(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, "keys-fold", two_folders());
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.remote_closed
+                    .insert(format!("{}\u{1}/srv/a", saved.fingerprint));
+                cx.notify();
+            })
+        });
+        browse(&workspace, &mut cx);
+        cx.simulate_keystrokes("enter");
+        draw(&mut cx);
+        assert_eq!(followed(&workspace, &mut cx), ["second"]);
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_skips_rows_a_search_hides(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _box) = served(cx, "keys-search", two_folders());
+        cx.update(|window, cx| {
+            let search = workspace.read(cx).tab_search.clone();
+            search.update(cx, |state, cx| state.set_value("second", window, cx));
+        });
+        browse(&workspace, &mut cx);
+        cx.simulate_keystrokes("enter");
+        draw(&mut cx);
+        assert_eq!(followed(&workspace, &mut cx), ["second"]);
+    }
+
+    fn a_menu_is_open(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        workspace.read_with(cx, |ws, _| ws.menu_open("tab-menu"))
+    }
+
+    #[gpui_kit::test]
+    fn a_listed_terminal_row_has_a_menu(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _box) =
+            served_with(cx, "shell-menu", Vec::new(), true);
+        cx.update(|_, cx| {
+            remote::set_terminal_list(
+                &saved.fingerprint,
+                vec![remote::TerminalInfo {
+                    terminal: "shell".into(),
+                    cwd: "/srv/x".into(),
+                }],
+                cx,
+            )
+        });
+        draw(&mut cx);
+        let position = center(&mut cx, "detached-relay-terminal");
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        assert!(a_menu_is_open(&workspace, &mut cx));
+    }
+
+    #[gpui_kit::test]
+    fn an_open_terminal_row_is_its_tabs_row(cx: &mut TestAppContext) {
+        use super::super::machines::launcher_tests::relay_pair;
+
+        cx.executor().allow_parking();
+        let (workspace, mut cx, saved, _scratch, _box) =
+            served_with(cx, "shell-tab", Vec::new(), true);
+        let (shell, _peer) = relay_pair();
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.show_relay_terminal(
+                    saved.fingerprint.clone(),
+                    "Relay shell".into(),
+                    remote::RelayTerminal::for_test(shell, "shell"),
+                    None,
+                    window,
+                    cx,
+                );
+            })
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("sidebar-machine-tab-0-0").is_some());
+        let position = center(&mut cx, "open-relay-terminal");
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        assert!(a_menu_is_open(&workspace, &mut cx));
+    }
+
+    #[gpui_kit::test]
+    fn right_click_renames_this_machines_detached_session(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, scratch, _box) = served(cx, "here-rename", Vec::new());
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let here =
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Unix(ours), "here".into())
+                .unwrap();
+        let sessions = vec![listed("mine", Some(&scratch.0.to_string_lossy()))];
+        cx.update(|_, cx| {
+            remote::serve_this_machine(here, sessions, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.spaces[0].sidebar_expanded = true;
+                cx.notify();
+            })
+        });
+        draw(&mut cx);
+        let position = center(&mut cx, "sidebar-remote-session-here-mine");
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        // Pin, then Rename.
+        cx.simulate_keystrokes("down down enter");
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, cx| {
+            let pane = ws.renaming.as_ref().expect("no name field").pane;
+            let session = ws.panes[&pane].session.as_ref().unwrap().read(cx);
+            assert_eq!(session.served(), Some("mine"));
+        });
+    }
 }
