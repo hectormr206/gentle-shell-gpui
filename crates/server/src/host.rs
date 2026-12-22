@@ -916,7 +916,10 @@ fn note_background(background: &mut std::collections::BTreeSet<String>, details:
         let Some(id) = agent["taskId"].as_str() else {
             return false;
         };
-        let status = agent["status"].as_str().unwrap_or_default();
+        // Its messages and questions name it without a status: no change.
+        let Some(status) = agent["status"].as_str() else {
+            return false;
+        };
         (
             format!("agent:{id}"),
             matches!(
@@ -4939,6 +4942,15 @@ mod tests {
         // A subagent run to its end in the turn is never counted.
         assert!(!note_background(&mut background, &agent("failed")));
         assert!(!note_background(&mut background, &json!({"other": 1})));
+
+        // A message or question from a running subagent carries no status: it
+        // still runs.
+        assert!(note_background(&mut background, &agent("running")));
+        for kind in ["notification", "query"] {
+            let message = json!({"gentleAgents": {"taskId": "t1", "kind": kind}});
+            assert!(!note_background(&mut background, &message), "{kind}");
+        }
+        assert!(!background.is_empty());
     }
 
     #[test]
