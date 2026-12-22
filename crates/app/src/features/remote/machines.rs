@@ -1728,6 +1728,15 @@ pub(crate) fn terminal_machine<'a>(
     Err(language::text(cx, why).replace("{}", name))
 }
 
+/// The sessions the machine whose key is `fingerprint` now lists.
+#[cfg(test)]
+pub(crate) fn set_session_list(fingerprint: &str, sessions: Vec<SessionInfo>, cx: &mut App) {
+    if let Some(machine) = machine(fingerprint, cx) {
+        machine.sessions = sessions;
+        cx.refresh_windows();
+    }
+}
+
 pub(crate) fn set_terminal_list(fingerprint: &str, terminals: Vec<TerminalInfo>, cx: &mut App) {
     if let Some(machine) = machine(fingerprint, cx) {
         machine.terminals = Some(terminals);

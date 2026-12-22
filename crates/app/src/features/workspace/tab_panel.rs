@@ -504,6 +504,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Another machine's agents are asked about, or left, as remembered.
+        if self.close_remote_selection(space, &ids, &[], window, cx) {
+            return;
+        }
         let Some(space_ref) = self.spaces.get(space) else {
             return;
         };

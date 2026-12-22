@@ -163,8 +163,6 @@ pub(super) enum SessionRow {
 #[derive(Clone)]
 pub(super) struct RemoteRow {
     pub target: MachineTarget,
-    /// Its agent is at work or waiting for an answer.
-    pub working: bool,
     /// Whether it can go up, and down, in its list; none when that list
     /// can't be reordered.
     pub moves: Option<(bool, bool)>,
@@ -263,9 +261,7 @@ impl Workspace {
                     self.open_then(&remote.target, action, window, cx);
                 }
                 OnListed::End => match &remote.target {
-                    MachineTarget::Session(at) => {
-                        self.close_session_row(at.clone(), remote.working, window, cx)
-                    }
+                    MachineTarget::Session(at) => self.close_session_row(at.clone(), window, cx),
                     shell @ MachineTarget::Shell { .. } => self.end_shell(shell, window, cx),
                 },
                 OnListed::Move(direction) => self.move_machine_row(&remote.target, direction, cx),
@@ -311,7 +307,6 @@ impl Workspace {
     pub(super) fn open_session_menu(
         &mut self,
         target: MachineTarget,
-        working: bool,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -320,7 +315,7 @@ impl Workspace {
         if self.open_rows_menu(row_id(&machine, &item), position, window, cx) {
             return;
         }
-        let row = self.listed_row(target, working);
+        let row = self.listed_row(target);
         let weak = cx.entity().downgrade();
         self.open_owned_menu(
             "tab-menu",
@@ -345,7 +340,6 @@ mod tests {
                 session: "s".into(),
                 title: "s".into(),
             }),
-            working: false,
             moves: None,
         }
     }
@@ -393,7 +387,6 @@ mod tests {
                 id: "t".into(),
                 pane: None,
             },
-            working: false,
             moves: None,
         });
         assert_eq!(

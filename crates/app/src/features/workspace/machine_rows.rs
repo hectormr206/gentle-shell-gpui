@@ -2,13 +2,9 @@
 //! ⌘/Ctrl and Shift selection with its menu, and an order given by hand,
 //! kept on this computer over the machine's own.
 
-use gentle_core::remote_tab_close::RemoteTabClose;
-
-use super::remote_close::{choice, end_listed};
 use super::session_menu::{RemoteRow, SessionRow, SessionRowAction};
 use super::sidebars::{MachineTarget, row_id, row_item};
 use super::*;
-use crate::features::remote::SessionRef;
 use crate::features::workspaces::MachineItem;
 use crate::shared::language;
 
@@ -169,8 +165,15 @@ impl Workspace {
                     PopupMenuItem::new(line("workspace.tabs.close_count.prefix"))
                         .icon(Icon::new(IconName::X))
                         .on_click(move |_, window, cx| {
-                            let _ = for_close
-                                .update(cx, |this, cx| this.close_rows(&closed, window, cx));
+                            let _ = for_close.update(cx, |this, cx| {
+                                this.close_remote_selection(
+                                    0,
+                                    &closed.tabs,
+                                    &closed.rows,
+                                    window,
+                                    cx,
+                                );
+                            });
                         }),
                 )
             },
@@ -208,91 +211,6 @@ impl Workspace {
                 self.open_then(target, SessionRowAction::Pin, window, cx);
             }
         }
-    }
-
-    /// Close every picked row, asking once while any of them is at work or
-    /// has something unsaved.
-    fn close_rows(&mut self, picked: &Picked, window: &mut Window, cx: &mut Context<Self>) {
-        let leaves: Vec<PaneId> = self
-            .spaces
-            .iter()
-            .flat_map(|space| &space.tabs)
-            .filter(|tab| picked.tabs.contains(&tab.id) && tab.is_built())
-            .flat_map(Tab::leaves)
-            .collect();
-        let unsaved = self.unsaved_titles(leaves.clone(), cx);
-        let mut busy = self.busy_titles(leaves.clone(), cx);
-        // Agents on another machine that a single close would ask about.
-        for pane in leaves {
-            let asks = self
-                .pane_agent(pane, cx)
-                .is_some_and(|agent| agent.read(cx).close_needs_asking(cx));
-            let title = self.pane_title(pane);
-            if asks && !busy.contains(&title) {
-                busy.push(title);
-            }
-        }
-        // And listed ones a single × would ask about.
-        if choice(cx) != RemoteTabClose::End {
-            busy.extend(picked.rows.iter().filter_map(|row| match row {
-                MachineTarget::Session(at)
-                    if at.machine != gentle_core::remote_machines::THIS_MACHINE
-                        && session_working(at, cx) =>
-                {
-                    Some(SharedString::from(at.title.clone()))
-                }
-                _ => None,
-            }));
-        }
-        if unsaved.is_empty() && busy.is_empty() {
-            self.close_rows_now(picked, window, cx);
-        } else {
-            let picked = picked.clone();
-            self.confirm_close(unsaved, busy, window, cx, move |this, window, cx| {
-                this.close_rows_now(&picked, window, cx)
-            });
-        }
-    }
-
-    fn close_rows_now(&mut self, picked: &Picked, window: &mut Window, cx: &mut Context<Self>) {
-        // The remembered answer; asked here once, it ends them.
-        let answer = match choice(cx) {
-            RemoteTabClose::Leave => RemoteTabClose::Leave,
-            _ => RemoteTabClose::End,
-        };
-        for space in (0..self.spaces.len()).rev() {
-            let tabs: Vec<(usize, usize)> = self.spaces[space]
-                .tabs
-                .iter()
-                .enumerate()
-                .filter(|(_, tab)| picked.tabs.contains(&tab.id))
-                .map(|(index, tab)| (index, tab.id))
-                .collect();
-            if tabs.is_empty() {
-                continue;
-            }
-            for &(index, _) in &tabs {
-                self.settle_remote_close(space, index, answer, cx);
-            }
-            let ids: Vec<usize> = tabs.into_iter().map(|(_, id)| id).collect();
-            self.close_tab_ids_now(space, &ids, window, cx);
-        }
-        for target in &picked.rows {
-            match target {
-                MachineTarget::Session(at) => {
-                    if self.target_pane(target, cx).is_some() {
-                        self.close_session_row(at.clone(), false, window, cx);
-                    } else if answer == RemoteTabClose::End
-                        || at.machine == gentle_core::remote_machines::THIS_MACHINE
-                        || !session_working(at, cx)
-                    {
-                        end_listed(at, window, cx);
-                    }
-                }
-                MachineTarget::Shell { .. } => self.end_shell(target, window, cx),
-            }
-        }
-        self.clear_tab_selection(cx);
     }
 
     /// The pane showing what `target` names, if one does.
@@ -399,28 +317,9 @@ impl Workspace {
     }
 
     /// The menu row of `target`, with the moves its list allows.
-    pub(super) fn listed_row(&self, target: MachineTarget, working: bool) -> SessionRow {
+    pub(super) fn listed_row(&self, target: MachineTarget) -> SessionRow {
         let (machine, item) = row_item(&target);
         let moves = self.place_of(&machine, &item).map(|place| place.moves());
-        SessionRow::Listed(RemoteRow {
-            target,
-            working,
-            moves,
-        })
+        SessionRow::Listed(RemoteRow { target, moves })
     }
-}
-
-/// Whether `at`'s agent is at work or waiting, as its machine lists it.
-fn session_working(at: &SessionRef, cx: &App) -> bool {
-    use gentle_core::remote_machines::Tone;
-    crate::features::remote::get(cx)
-        .and_then(|state| {
-            let machine = state
-                .machines()
-                .iter()
-                .find(|m| m.saved.fingerprint == at.machine)?;
-            let info = machine.sessions.iter().find(|i| i.id == at.session)?;
-            machine.status(info)
-        })
-        .is_some_and(|status| matches!(status.tone, Tone::Working | Tone::Waiting))
 }

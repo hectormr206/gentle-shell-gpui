@@ -12,6 +12,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::DialogFooter;
 
+use super::panes::close_warnings;
+use super::sidebars::MachineTarget;
 use super::*;
 use crate::features::remote::SessionRef;
 use crate::shared::language;
@@ -52,6 +54,62 @@ pub fn set_choice(choice: RemoteTabClose, cx: &mut App) {
 
 /// What to do with the answer to the close question.
 type Answer = Rc<dyn Fn(&mut Workspace, RemoteTabClose, &mut Window, &mut Context<Workspace>)>;
+
+/// What the question says and its two answers.
+#[derive(Clone)]
+struct Question {
+    title: String,
+    description: String,
+    leave: String,
+    end: String,
+}
+
+impl Question {
+    /// Over one tab or session `title`, running on `machine`.
+    fn one(title: &str, machine: &str, cx: &App) -> Self {
+        Self {
+            title: language::text(cx, "workspace.remote_close.title").replace("{}", title),
+            description: language::text(cx, "workspace.remote_close.why").replace("{}", machine),
+            leave: language::text(cx, "workspace.remote_close.leave").replace("{}", machine),
+            end: language::text(cx, "workspace.remote_close.end").replace("{}", machine),
+        }
+    }
+
+    /// Over a selection with `agents` running on other machines.
+    fn many(agents: usize, cx: &App) -> Self {
+        let why = if agents == 1 {
+            language::text(cx, "workspace.remote_close.many.why_one")
+        } else {
+            language::text(cx, "workspace.remote_close.many.why").replace("{}", &agents.to_string())
+        };
+        Self {
+            title: language::text(cx, "workspace.remote_close.many.title"),
+            description: why,
+            leave: language::text(cx, "workspace.remote_close.many.leave"),
+            end: language::text(cx, "workspace.remote_close.many.end"),
+        }
+    }
+}
+
+/// Whether a listed session is asked about before it ends: another machine's
+/// one at work or waiting, or one whose status isn't known (the machine is
+/// away, no longer lists it, or doesn't say). Read when the action runs.
+fn listed_needs_asking(at: &SessionRef, cx: &App) -> bool {
+    use crate::features::remote::MachineState;
+    use gentle_core::remote_machines::Tone;
+    if at.machine == gentle_core::remote_machines::THIS_MACHINE {
+        return false;
+    }
+    crate::features::remote::get(cx)
+        .and_then(|state| {
+            let machine = state.machines().iter().find(|m| {
+                m.saved.fingerprint == at.machine && m.state == MachineState::Connected
+            })?;
+            let info = machine.sessions.iter().find(|i| i.id == at.session)?;
+            machine.status(info)
+        })
+        .is_none_or(|status| matches!(status.tone, Tone::Working | Tone::Waiting))
+}
 
 /// Remember `answer` for the next close, when it is one.
 fn remember_choice(answer: RemoteTabClose, cx: &mut App) {
@@ -173,11 +231,11 @@ impl Workspace {
     }
 
     /// The × of a session row under a machine: a session open as a tab closes
-    /// as that tab does; a listed one at work asks first; an idle one ends.
+    /// as that tab does; a listed one at work, or of unknown status, asks
+    /// first; an idle one ends.
     pub(super) fn close_session_row(
         &mut self,
         at: SessionRef,
-        working: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -194,7 +252,7 @@ impl Workspace {
         }
         // One of this machine's stops at once, as it always has.
         let here = at.machine == gentle_core::remote_machines::THIS_MACHINE;
-        if here || !working || choice(cx) == RemoteTabClose::End {
+        if here || !listed_needs_asking(&at, cx) || choice(cx) == RemoteTabClose::End {
             end_listed(&at, window, cx);
             return;
         }
@@ -208,7 +266,178 @@ impl Workspace {
                 end_listed(&at, window, cx);
             }
         };
-        self.remote_close_dialog(title, machine, Rc::new(answer), window, cx);
+        let question = Question::one(&title, &machine, cx);
+        self.remote_close_dialog(question, Rc::new(answer), window, cx);
+    }
+
+    /// Close a selection that reaches another machine: tabs `ids`, of any
+    /// workspace, and the machine rows `rows` with no tab. False, doing
+    /// nothing, for one of `space`'s own tabs with no remote agent.
+    pub(super) fn close_remote_selection(
+        &mut self,
+        space: usize,
+        ids: &[usize],
+        rows: &[MachineTarget],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let local = rows.is_empty()
+            && ids.iter().all(|id| {
+                self.spaces
+                    .get(space)
+                    .is_some_and(|s| s.tabs.iter().any(|tab| tab.id == *id))
+            })
+            && self
+                .remote_panes(&self.selection_panes(ids, rows, cx), cx)
+                .is_empty();
+        if !local {
+            self.close_selection(ids.to_vec(), rows.to_vec(), None, false, window, cx);
+        }
+        !local
+    }
+
+    /// The panes closing the selection closes: its built tabs' and those
+    /// following its machine rows.
+    fn selection_panes(&self, ids: &[usize], rows: &[MachineTarget], cx: &App) -> Vec<PaneId> {
+        let mut panes: Vec<PaneId> = self
+            .spaces
+            .iter()
+            .flat_map(|space| &space.tabs)
+            .filter(|tab| ids.contains(&tab.id) && tab.is_built())
+            .flat_map(Tab::leaves)
+            .collect();
+        for pane in rows.iter().filter_map(|row| self.target_pane(row, cx)) {
+            if !panes.contains(&pane) {
+                panes.push(pane);
+            }
+        }
+        panes
+    }
+
+    /// Those of `panes` whose agent runs on another machine.
+    fn remote_panes(&self, panes: &[PaneId], cx: &App) -> Vec<PaneId> {
+        panes
+            .iter()
+            .copied()
+            .filter(|pane| {
+                self.pane_agent(*pane, cx)
+                    .is_some_and(|agent| agent.read(cx).remote_machine().is_some())
+            })
+            .collect()
+    }
+
+    /// Close the selection. With the choice Ask and an agent a single close
+    /// would ask about, one question covers it all, its warnings included;
+    /// else "Close anyway?" as for tabs (`confirmed` once accepted), after
+    /// which everything is looked at again. `asked` is the question's answer.
+    fn close_selection(
+        &mut self,
+        ids: Vec<usize>,
+        rows: Vec<MachineTarget>,
+        asked: Option<RemoteTabClose>,
+        confirmed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panes = self.selection_panes(&ids, &rows, cx);
+        let remote = self.remote_panes(&panes, cx);
+        let needs_asking: Vec<PaneId> = remote
+            .iter()
+            .copied()
+            .filter(|pane| {
+                self.pane_agent(*pane, cx)
+                    .is_some_and(|agent| agent.read(cx).close_needs_asking(cx))
+            })
+            .collect();
+        let listed: Vec<&SessionRef> = rows
+            .iter()
+            .filter(|row| self.target_pane(row, cx).is_none())
+            .filter_map(|row| match row {
+                MachineTarget::Session(at) => Some(at),
+                MachineTarget::Shell { .. } => None,
+            })
+            .collect();
+        let choice = asked.unwrap_or_else(|| choice(cx));
+        if asked.is_none() {
+            let unsaved = self.unsaved_titles(panes.clone(), cx);
+            if choice == RemoteTabClose::Ask
+                && (!needs_asking.is_empty() || listed.iter().any(|at| listed_needs_asking(at, cx)))
+            {
+                let elsewhere = listed
+                    .iter()
+                    .filter(|at| at.machine != gentle_core::remote_machines::THIS_MACHINE)
+                    .count();
+                let mut question = Question::many(remote.len() + elsewhere, cx);
+                // This computer's own agents; the question covers the others.
+                let busy = self.busy_titles(
+                    panes.iter().copied().filter(|pane| !remote.contains(pane)),
+                    cx,
+                );
+                let warnings = close_warnings(&unsaved, &busy, cx);
+                if !warnings.is_empty() {
+                    question.description = format!("{} {warnings}", question.description);
+                }
+                let answer = move |this: &mut Self,
+                                   answer: RemoteTabClose,
+                                   window: &mut Window,
+                                   cx: &mut Context<Self>| {
+                    this.close_selection(ids.clone(), rows.clone(), Some(answer), true, window, cx);
+                };
+                self.remote_close_dialog(question, Rc::new(answer), window, cx);
+                return;
+            }
+            let busy = self.busy_titles(panes.clone(), cx);
+            if !confirmed && !(unsaved.is_empty() && busy.is_empty()) {
+                self.confirm_close(unsaved, busy, window, cx, move |this, window, cx| {
+                    this.close_selection(ids.clone(), rows.clone(), None, true, window, cx);
+                });
+                return;
+            }
+        }
+
+        for pane in remote {
+            let Some(agent) = self.pane_agent(pane, cx) else {
+                continue;
+            };
+            let asks = needs_asking.contains(&pane);
+            agent.update(cx, |agent, _| match choice {
+                // Picked in the question, it leaves every one of them.
+                RemoteTabClose::Leave if asks || asked.is_some() => agent.leave_running(),
+                RemoteTabClose::End if asks => agent.end_on_close(),
+                _ => {}
+            });
+        }
+        // Rows with no tab of their own.
+        for row in &rows {
+            let pane = self.target_pane(row, cx);
+            match row {
+                MachineTarget::Session(at) => match pane {
+                    Some(pane) => {
+                        self.reveal_pane(pane, window, cx);
+                        self.close_pane_now(pane, window, cx);
+                    }
+                    // Left running, it stays listed.
+                    None if choice == RemoteTabClose::Leave => {}
+                    None => end_listed(at, window, cx),
+                },
+                // A shell is no agent: it ends as its × does, unless the
+                // question was answered "leave".
+                MachineTarget::Shell { .. } if asked == Some(RemoteTabClose::Leave) => {}
+                MachineTarget::Shell { .. } => self.end_shell(row, window, cx),
+            }
+        }
+        for space in (0..self.spaces.len()).rev() {
+            let tabs: Vec<usize> = self.spaces[space]
+                .tabs
+                .iter()
+                .filter(|tab| ids.contains(&tab.id))
+                .map(|tab| tab.id)
+                .collect();
+            if !tabs.is_empty() {
+                self.close_tab_ids_now(space, &tabs, window, cx);
+            }
+        }
+        self.clear_tab_selection(cx);
     }
 
     /// Close the split pane following a session: only it, its neighbours
@@ -242,7 +471,8 @@ impl Workspace {
         };
         match choice(cx) {
             RemoteTabClose::Ask => {
-                self.remote_close_dialog(title, machine, Rc::new(settle), window, cx)
+                let question = Question::one(&title, &machine, cx);
+                self.remote_close_dialog(question, Rc::new(settle), window, cx)
             }
             answer => settle(self, answer, window, cx),
         }
@@ -267,15 +497,14 @@ impl Workspace {
             // Already saved by the dialog.
             this.answer_remote_tab_close(space, id, answer, false, window, cx);
         };
-        self.remote_close_dialog(title, machine, Rc::new(answer), window, cx);
+        let question = Question::one(&title, &machine, cx);
+        self.remote_close_dialog(question, Rc::new(answer), window, cx);
     }
 
-    /// The question itself, over tab or session `title`, running on
-    /// `machine`; `answer` runs with what was chosen.
+    /// The question itself; `answer` runs with what was chosen.
     fn remote_close_dialog(
         &mut self,
-        title: String,
-        machine: String,
+        question: Question,
         answer: Answer,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -283,11 +512,12 @@ impl Workspace {
         let remember = Rc::new(Cell::new(false));
         let this = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, cx| {
-            let title = language::text(cx, "workspace.remote_close.title").replace("{}", &title);
-            let description =
-                language::text(cx, "workspace.remote_close.why").replace("{}", &machine);
-            let leave = language::text(cx, "workspace.remote_close.leave").replace("{}", &machine);
-            let end = language::text(cx, "workspace.remote_close.end").replace("{}", &machine);
+            let Question {
+                title,
+                description,
+                leave,
+                end,
+            } = question.clone();
             let cancel = language::text(cx, "workspace.remote_close.cancel");
             let (leaving, ending) = (this.clone(), this.clone());
             let (leave_answer, end_answer) = (answer.clone(), answer.clone());
@@ -322,6 +552,7 @@ impl Workspace {
                         .justify_center()
                         .child(
                             Button::new("remote-close-leave")
+                                .debug_selector(|| "remote-close-leave".into())
                                 .primary()
                                 .label(leave)
                                 .on_click(move |_, window, cx| {
@@ -336,6 +567,7 @@ impl Workspace {
                         )
                         .child(
                             Button::new("remote-close-end")
+                                .debug_selector(|| "remote-close-end".into())
                                 .danger()
                                 .label(end)
                                 .on_click(move |_, window, cx| {
@@ -350,6 +582,7 @@ impl Workspace {
                         )
                         .child(
                             Button::new("remote-close-cancel")
+                                .debug_selector(|| "remote-close-cancel".into())
                                 .label(cancel)
                                 .on_click(move |_, window, cx| window.close_dialog(cx)),
                         ),

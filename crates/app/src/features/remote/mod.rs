@@ -48,8 +48,6 @@ pub(crate) use login::TestLoginConnections;
 pub(crate) use login::{RemoteLogin, open_login};
 pub(crate) use machines::AddMachineError;
 pub(crate) use machines::attach_deferred;
-#[cfg(test)]
-pub(crate) use machines::set_terminal_list;
 pub(crate) use machines::{
     AssignmentDelivery, AssignmentHistory, AssignmentRun, BotCreateError, IdleTimeout,
     close_detached_terminal, create_bot, follow_shell_folders, login_target, refresh_assignments,
@@ -69,6 +67,8 @@ pub use machines::{
 pub(crate) use machines::{reconnect, serve_machine};
 #[cfg(all(test, unix))]
 pub(crate) use machines::{run_over, serve_this_machine, set_machine_state, set_this_machine};
+#[cfg(test)]
+pub(crate) use machines::{set_session_list, set_terminal_list};
 pub use runner::Runner;
 #[cfg(test)]
 pub(crate) use terminals::TestTerminalConnections;

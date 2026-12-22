@@ -1122,7 +1122,7 @@ impl Workspace {
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    this.open_session_menu(menu_target.clone(), false, event.position, window, cx);
+                    this.open_session_menu(menu_target.clone(), event.position, window, cx);
                 }),
             )
     }
@@ -1374,7 +1374,6 @@ impl Workspace {
         entry.needs_you = tone == Some(Tone::Waiting);
         entry.failed = tone == Some(Tone::Error);
         entry.asleep = tone == Some(Tone::Asleep);
-        let working = entry.running || entry.needs_you;
         let title = entry.title.clone();
         let close_at = at.clone();
         let chrome = RowChrome {
@@ -1388,7 +1387,7 @@ impl Workspace {
             close_selector: format!("sidebar-close-remote-session-{key}"),
             close_tip,
             close: Box::new(move |this, window, cx| {
-                this.close_session_row(close_at.clone(), working, window, cx)
+                this.close_session_row(close_at.clone(), window, cx)
             }),
             close_always: false,
         };
@@ -1417,7 +1416,6 @@ impl Workspace {
                     cx.stop_propagation();
                     this.open_session_menu(
                         MachineTarget::Session(menu_at.clone()),
-                        working,
                         event.position,
                         window,
                         cx,

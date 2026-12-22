@@ -3600,10 +3600,12 @@ mod tests {
     /// Two sessions of one folder of `box`, so a row the first click moves
     /// has a neighbour that could take the second.
     fn two_sessions() -> Vec<SessionInfo> {
-        vec![
-            listed("first", Some("/srv/x")),
-            listed("second", Some("/srv/x")),
-        ]
+        ["first", "second"]
+            .map(|id| SessionInfo {
+                activity: Some(pi_rpc::remote::relay::Activity::Idle),
+                ..listed(id, Some("/srv/x"))
+            })
+            .into()
     }
 
     const SECOND: &str = "sidebar-remote-session-0-0-1";
@@ -4368,5 +4370,375 @@ mod tests {
             "sidebar-remote-session-0-w0-0",
             "sidebar-remote-session-0-w0-1"
         ));
+    }
+
+    // ── Closing a selection never ends an agent without saying so ────────
+
+    use gentle_core::remote_tab_close::RemoteTabClose as CloseChoice;
+
+    fn remember(cx: &mut VisualTestContext, choice: CloseChoice) {
+        cx.update(|_, cx| {
+            cx.set_global(super::super::super::remote_close::Choice(choice));
+        });
+    }
+
+    fn dialog(cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| window.has_active_dialog(cx))
+    }
+
+    /// The Leave running / End question is what is up.
+    fn asking(cx: &mut VisualTestContext) -> bool {
+        dialog(cx) && cx.debug_bounds("remote-close-end").is_some()
+    }
+
+    fn answer(cx: &mut VisualTestContext, button: &'static str) {
+        let at = center(cx, button);
+        cx.simulate_click(at, gpui_kit::Modifiers::none());
+        draw(cx);
+        assert!(!dialog(cx), "a second dialog followed the answer");
+    }
+
+    /// The sessions `box` was sent a `close` for, until now.
+    fn closed_ids(
+        saved: &SavedMachine,
+        received: &std::sync::mpsc::Receiver<serde_json::Value>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<String> {
+        let mut ids: Vec<String> = sent_until_now(&saved.fingerprint, received, cx)
+            .into_iter()
+            .filter(|m| m["type"] == "close")
+            .map(|m| m["session"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Select both rows and pick Close in their menu.
+    fn close_both(cx: &mut VisualTestContext) {
+        draw(cx);
+        toggle(cx, FIRST);
+        toggle(cx, SECOND);
+        pick_close(cx);
+    }
+
+    fn pick_close(cx: &mut VisualTestContext) {
+        let at = center(cx, SECOND);
+        press(cx, at, gpui_kit::MouseButton::Right, 1);
+        cx.simulate_keystrokes("down down enter");
+        draw(cx);
+    }
+
+    /// Two listed rows, one working: the answer to the one question.
+    fn listed_selection(cx: &mut TestAppContext, name: &str, button: &'static str) -> Vec<String> {
+        let (_workspace, mut cx, saved, _scratch, received) = served(cx, name, working_sessions());
+        close_both(&mut cx);
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+        answer(&mut cx, button);
+        closed_ids(&saved, &received, &mut cx)
+    }
+
+    #[gpui_kit::test]
+    fn ending_a_listed_selection_ends_each(cx: &mut TestAppContext) {
+        let ids = listed_selection(cx, "sel-end", "remote-close-end");
+        assert_eq!(ids, ["first", "second"]);
+    }
+
+    #[gpui_kit::test]
+    fn leaving_a_listed_selection_sends_nothing(cx: &mut TestAppContext) {
+        assert!(listed_selection(cx, "sel-leave", "remote-close-leave").is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn cancelling_a_listed_selection_sends_nothing(cx: &mut TestAppContext) {
+        assert!(listed_selection(cx, "sel-cancel", "remote-close-cancel").is_empty());
+    }
+
+    fn remembered(cx: &mut TestAppContext, name: &str, choice: CloseChoice) -> Vec<String> {
+        let (_workspace, mut cx, saved, _scratch, received) = served(cx, name, working_sessions());
+        remember(&mut cx, choice);
+        close_both(&mut cx);
+        assert!(!dialog(&mut cx));
+        closed_ids(&saved, &received, &mut cx)
+    }
+
+    #[gpui_kit::test]
+    fn a_remembered_leave_keeps_listed_sessions_without_a_dialog(cx: &mut TestAppContext) {
+        assert!(remembered(cx, "sel-kept", CloseChoice::Leave).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_remembered_end_ends_listed_sessions_without_a_dialog(cx: &mut TestAppContext) {
+        let ids = remembered(cx, "sel-ended", CloseChoice::End);
+        assert_eq!(ids, ["first", "second"]);
+    }
+
+    /// Both sessions open as tabs of a server with no undo, and selected.
+    fn open_selection(
+        cx: &mut TestAppContext,
+        name: &str,
+        choice: CloseChoice,
+    ) -> (
+        Entity<Workspace>,
+        VisualTestContext,
+        SavedMachine,
+        Scratch,
+        std::sync::mpsc::Receiver<serde_json::Value>,
+        impl Sized,
+    ) {
+        let (workspace, mut cx, saved, scratch, received) = served(cx, name, two_sessions());
+        remember(&mut cx, choice);
+        let agents = (
+            open_played(&workspace, &saved, "first", &mut cx),
+            open_played(&workspace, &saved, "second", &mut cx),
+        );
+        (workspace, cx, saved, scratch, received, agents)
+    }
+
+    /// Close the two open tabs' rows; `button` answers the question.
+    fn close_open(
+        cx: &mut TestAppContext,
+        name: &str,
+        button: &'static str,
+    ) -> (Vec<String>, Vec<String>) {
+        let (workspace, mut cx, saved, _scratch, received, _agents) =
+            open_selection(cx, name, CloseChoice::Ask);
+        close_both(&mut cx);
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+        answer(&mut cx, button);
+        let mut open = followed(&workspace, &mut cx);
+        open.sort();
+        (open, closed_ids(&saved, &received, &mut cx))
+    }
+
+    #[gpui_kit::test]
+    fn ending_open_selected_tabs_ends_their_agents(cx: &mut TestAppContext) {
+        let (open, ids) = close_open(cx, "open-end", "remote-close-end");
+        assert!(open.is_empty(), "{open:?}");
+        assert_eq!(ids, ["first", "second"]);
+    }
+
+    #[gpui_kit::test]
+    fn leaving_open_selected_tabs_detaches_them(cx: &mut TestAppContext) {
+        let (open, ids) = close_open(cx, "open-leave", "remote-close-leave");
+        assert!(open.is_empty(), "{open:?}");
+        assert!(ids.is_empty(), "{ids:?}");
+    }
+
+    #[gpui_kit::test]
+    fn cancelling_open_selected_tabs_closes_nothing(cx: &mut TestAppContext) {
+        let (open, ids) = close_open(cx, "open-cancel", "remote-close-cancel");
+        assert_eq!(open, ["first", "second"]);
+        assert!(ids.is_empty(), "{ids:?}");
+    }
+
+    fn remembered_open(cx: &mut TestAppContext, name: &str, choice: CloseChoice) -> Vec<String> {
+        let (workspace, mut cx, saved, _scratch, received, _agents) =
+            open_selection(cx, name, choice);
+        close_both(&mut cx);
+        assert!(!dialog(&mut cx));
+        assert!(followed(&workspace, &mut cx).is_empty());
+        closed_ids(&saved, &received, &mut cx)
+    }
+
+    #[gpui_kit::test]
+    fn a_remembered_leave_detaches_open_selected_tabs(cx: &mut TestAppContext) {
+        assert!(remembered_open(cx, "open-kept", CloseChoice::Leave).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_remembered_end_ends_open_selected_tabs(cx: &mut TestAppContext) {
+        let ids = remembered_open(cx, "open-ended", CloseChoice::End);
+        assert_eq!(ids, ["first", "second"]);
+    }
+
+    /// The tab menu's own selection (no machine row in hand) asks too.
+    #[gpui_kit::test]
+    fn closing_selected_remote_tabs_from_the_tab_menu_asks(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received, _agents) =
+            open_selection(cx, "tab-menu", CloseChoice::Ask);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let ids = ws.spaces[0].tabs.iter().map(|tab| tab.id).collect();
+                ws.close_selected_tabs(0, ids, window, cx);
+            })
+        });
+        draw(&mut cx);
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+        answer(&mut cx, "remote-close-cancel");
+        assert_eq!(followed(&workspace, &mut cx).len(), 2);
+    }
+
+    /// One open tab and one listed working session, in one question.
+    fn close_mixed(cx: &mut TestAppContext, name: &str, button: &'static str) -> Vec<String> {
+        let (workspace, mut cx, saved, _scratch, received) = served(cx, name, working_sessions());
+        let _agent = open_played(&workspace, &saved, "first", &mut cx);
+        close_both(&mut cx);
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+        answer(&mut cx, button);
+        closed_ids(&saved, &received, &mut cx)
+    }
+
+    #[gpui_kit::test]
+    fn ending_a_mixed_selection_ends_both(cx: &mut TestAppContext) {
+        let ids = close_mixed(cx, "mixed-end", "remote-close-end");
+        assert_eq!(ids, ["first", "second"]);
+    }
+
+    #[gpui_kit::test]
+    fn leaving_a_mixed_selection_ends_neither(cx: &mut TestAppContext) {
+        assert!(close_mixed(cx, "mixed-leave", "remote-close-leave").is_empty());
+    }
+
+    // ── The status is read when the action runs ──────────────────────────
+
+    fn lists(cx: &mut VisualTestContext, saved: &SavedMachine, sessions: Vec<SessionInfo>) {
+        cx.update(|_, cx| remote::set_session_list(&saved.fingerprint, sessions, cx));
+    }
+
+    /// The × as drawn while idle, pressed after the session started working.
+    #[gpui_kit::test]
+    fn a_session_working_since_it_was_drawn_is_asked_about(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, saved, _scratch, received) =
+            served(cx, "late-row", two_sessions());
+        draw(&mut cx);
+        let row = center(&mut cx, SECOND);
+        cx.simulate_mouse_move(row, None, gpui_kit::Modifiers::none());
+        draw(&mut cx);
+        let close = center(&mut cx, "sidebar-close-remote-session-0-0-1");
+        lists(&mut cx, &saved, working_sessions());
+        cx.simulate_click(close, gpui_kit::Modifiers::none());
+        draw(&mut cx);
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_session_working_since_its_menu_opened_is_asked_about(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, saved, _scratch, received) =
+            served(cx, "late-menu", two_sessions());
+        draw(&mut cx);
+        let row = center(&mut cx, SECOND);
+        press(&mut cx, row, gpui_kit::MouseButton::Right, 1);
+        lists(&mut cx, &saved, working_sessions());
+        // Pin, Rename, Move up, End session.
+        cx.simulate_keystrokes("down down down down enter");
+        draw(&mut cx);
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_session_working_since_the_selection_menu_opened_is_asked_about(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, saved, _scratch, received) =
+            served(cx, "late-selection", two_sessions());
+        draw(&mut cx);
+        toggle(&mut cx, FIRST);
+        toggle(&mut cx, SECOND);
+        let row = center(&mut cx, SECOND);
+        press(&mut cx, row, gpui_kit::MouseButton::Right, 1);
+        lists(&mut cx, &saved, working_sessions());
+        cx.simulate_keystrokes("down down enter");
+        draw(&mut cx);
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    /// Gone from the list, or listed without saying what it does.
+    #[gpui_kit::test]
+    fn a_session_of_unknown_status_is_asked_about(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, saved, _scratch, received) = served(
+            cx,
+            "unknown",
+            vec![
+                listed("first", Some("/srv/x")),
+                listed("second", Some("/srv/x")),
+            ],
+        );
+        draw(&mut cx);
+        close_row(&mut cx, "sidebar-close-remote-session-0-0-1");
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    /// Every tab's panes are at work.
+    fn all_working(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, _| {
+                let panes: Vec<_> = ws.spaces[0]
+                    .tabs
+                    .iter()
+                    .flat_map(|tab| tab.leaves())
+                    .collect();
+                for pane in panes {
+                    ws.panes.get_mut(&pane).unwrap().running = true;
+                }
+            })
+        });
+    }
+
+    /// A working local tab beside a working listed session.
+    fn local_and_listed(
+        cx: &mut TestAppContext,
+        name: &str,
+        choice: CloseChoice,
+    ) -> (
+        Entity<Workspace>,
+        VisualTestContext,
+        SavedMachine,
+        Scratch,
+        std::sync::mpsc::Receiver<serde_json::Value>,
+    ) {
+        let (workspace, mut cx, saved, scratch, received) = served(cx, name, working_sessions());
+        remember(&mut cx, choice);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.spaces[0].sidebar_expanded = true;
+                let root = ws.spaces[0].root.clone();
+                let kind = crate::shared::pane::PaneKind::Terminal;
+                ws.open_tab(kind, root, None, None, window, cx);
+            })
+        });
+        draw(&mut cx);
+        all_working(&workspace, &mut cx);
+        let local = center(&mut cx, "sidebar-tab-0-0");
+        press(&mut cx, local, gpui_kit::MouseButton::Left, 1);
+        modified(&mut cx, SECOND, gpui_kit::Modifiers::shift());
+        pick_close(&mut cx);
+        (workspace, cx, saved, scratch, received)
+    }
+
+    fn tab_count(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> usize {
+        workspace.read_with(cx, |ws, _| ws.spaces[0].tabs.len())
+    }
+
+    /// One question, with the local warning in it; cancelling leaves both.
+    #[gpui_kit::test]
+    fn a_local_tab_and_a_remote_agent_close_from_one_dialog(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received) =
+            local_and_listed(cx, "one-dialog", CloseChoice::Ask);
+        let tabs = tab_count(&workspace, &mut cx);
+        assert!(asking(&mut cx));
+        answer(&mut cx, "remote-close-cancel");
+        assert_eq!(tab_count(&workspace, &mut cx), tabs);
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    /// A remembered answer keeps the local "Close anyway?", and cancelling
+    /// it ends nothing anywhere.
+    #[gpui_kit::test]
+    fn a_remembered_end_still_waits_for_the_local_confirmation(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received) =
+            local_and_listed(cx, "local-confirm", CloseChoice::End);
+        let tabs = tab_count(&workspace, &mut cx);
+        assert!(dialog(&mut cx) && !asking(&mut cx));
+        cx.simulate_keystrokes("escape");
+        draw(&mut cx);
+        assert!(!dialog(&mut cx));
+        assert_eq!(tab_count(&workspace, &mut cx), tabs);
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
     }
 }
