@@ -456,7 +456,7 @@ The window's model picker sends `set_model` and `set_thinking_level` with `Sessi
 | `tool_execution_start` | ODD phase (`gentle_state::infer_phase`); job label for `bash_background` / `monitor`; device launches and device commands of `bash` / `bash_background` → `SessionEvent::Device` / `DeviceCommand` |
 | `tool_execution_end` | Task list (`todo`), jobs (`details.gentleJobs`), `gentle_design` canvas → `SessionEvent::DesignCanvas` (unless `design_canvas` events are the source, see Design canvas) |
 | `message_end` with `role: "custom"` | Updates jobs from `gentle-jobs.notice` |
-| Settled turn (`effects.settled`) | Refreshes stats and Git; `TurnEnded` alert unless `aborted` |
+| Settled turn (`effects.settled`) | Refreshes stats and Git. Unless `aborted`, a tab told by its own events (`follows_listing` false: WSL, a container, or a server that lists no activity) holds `TurnEnded` for 10 s (`TurnEndHold`); a tab following a server's session that lists what it does takes it from that list instead (`RemoteTurnEnd`: working, then idle for 10 s) |
 
 Custom message cards (`gentle-agents.result`, `gentle-agents.message`, `gentle-jobs.notice`) are drawn in `session/view/cards.rs`.
 

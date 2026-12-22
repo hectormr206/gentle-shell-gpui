@@ -104,6 +104,9 @@ pub enum Listing {
         activity: Activity,
         generation: Option<u64>,
     },
+    /// Listed idle since its server started again: what ran then was
+    /// interrupted, and it hasn't run since.
+    Restored { generation: Option<u64> },
 }
 
 /// A turn-ended alert of another machine's session, from what its server
@@ -123,6 +126,8 @@ pub struct RemoteTurnEnd {
     /// The person stopped a turn whose end isn't listed yet: that end isn't
     /// told.
     aborted: bool,
+    /// A turn started whose end isn't listed yet.
+    unlisted: bool,
 }
 
 impl RemoteTurnEnd {
@@ -139,11 +144,26 @@ impl RemoteTurnEnd {
     /// The turn was stopped by the person. Its end may be listed already, or
     /// only after.
     pub fn abort(&mut self) {
-        // An end already waiting is the stopped turn's. Otherwise its end is
+        // An end already waiting is the stopped turn's, unless a turn started
+        // after it: then, as with none waiting, the stopped turn's end is
         // still to be listed, maybe not even its start.
-        self.aborted = !self.pending;
+        self.aborted = !self.pending || self.unlisted;
         self.pending = false;
         self.due = None;
+    }
+
+    /// A turn started: a stop heard before it silenced an earlier one.
+    pub fn started(&mut self) {
+        self.unlisted = true;
+        self.aborted = false;
+    }
+
+    /// The tab's conversation was replaced: what waited to be told of the
+    /// other one is dropped. What the session was last listed as stays.
+    pub fn replaced(&mut self) {
+        self.pending = false;
+        self.due = None;
+        self.aborted = false;
     }
 
     /// What the list says at `now`. `true` when a grace started: the caller
@@ -167,6 +187,16 @@ impl RemoteTurnEnd {
                 activity,
                 generation,
             } => (activity, generation),
+            Listing::Restored { generation } => {
+                // A fresh start: nothing waits, and only its number is kept,
+                // for a turn that runs while nobody is looking.
+                *self = Self {
+                    reports: true,
+                    last: Some((Activity::Idle, generation)),
+                    ..Self::default()
+                };
+                return false;
+            }
         };
         self.reports = true;
         let was = self.last.replace((activity, generation));
@@ -196,6 +226,7 @@ impl RemoteTurnEnd {
             || offline && self.pending
             || changed && (offline || was == Activity::Idle);
         if ended {
+            self.unlisted = false;
             self.pending = true;
             self.due = Some(now + FINISHED_GRACE);
         }
@@ -556,6 +587,101 @@ mod tests {
             hold.observe(listed(Working, 4), t);
             assert!(hold.observe(listed(Idle, 5), t), "after {state:?}");
         }
+    }
+
+    #[test]
+    fn a_stop_silences_only_the_turn_it_stopped() {
+        let t = Instant::now();
+        // Stopped with a background job still running: the list stays
+        // working, and the next prompt's end is told.
+        let mut hold = RemoteTurnEnd::default();
+        hold.observe(listed(Working, 1), t);
+        hold.started();
+        hold.abort();
+        hold.observe(listed(Working, 1), t);
+        hold.started();
+        assert!(hold.observe(listed(Idle, 2), t), "the new turn is told");
+        // The previous end still waits when a new turn is stopped before the
+        // list shows it working.
+        let mut hold = RemoteTurnEnd::default();
+        hold.started();
+        hold.observe(listed(Working, 1), t);
+        assert!(hold.observe(listed(Idle, 2), t));
+        hold.started();
+        hold.abort();
+        assert!(!hold.release(t + FINISHED_GRACE));
+        assert!(!hold.observe(listed(Working, 3), t));
+        assert!(!hold.observe(listed(Idle, 4), t), "the stopped turn");
+        hold.started();
+        hold.observe(listed(Working, 5), t);
+        assert!(hold.observe(listed(Idle, 6), t));
+    }
+
+    #[test]
+    fn a_replaced_conversation_takes_its_waiting_end_with_it() {
+        let t = Instant::now();
+        let mut hold = RemoteTurnEnd::default();
+        hold.observe(listed(Working, 1), t);
+        assert!(hold.observe(listed(Idle, 2), t));
+        hold.replaced();
+        assert!(!hold.pending());
+        assert!(!hold.release(t + FINISHED_GRACE));
+        // What was last listed still counts.
+        assert!(!hold.observe(listed(Idle, 2), t));
+        assert!(hold.reports());
+        hold.observe(listed(Working, 3), t);
+        assert!(hold.observe(listed(Idle, 4), t));
+        // So does a stop heard before it: it was the other conversation's.
+        hold.observe(listed(Working, 5), t);
+        hold.abort();
+        hold.replaced();
+        assert!(hold.observe(listed(Idle, 6), t));
+    }
+
+    #[test]
+    fn a_session_restored_by_a_restart_never_finished() {
+        let off = Listing::Offline;
+        let restored = |generation| Listing::Restored {
+            generation: Some(generation),
+        };
+        // It worked when the server restarted.
+        assert_eq!(
+            run(&[(0, listed(Working, 1)), (2, off), (50, restored(9))]),
+            [0u64; 0]
+        );
+        // A turn stopped or waiting to be told before it is forgotten too.
+        assert_eq!(
+            run(&[
+                (0, listed(Working, 1)),
+                (1, listed(Idle, 2)),
+                (3, restored(9))
+            ]),
+            [0u64; 0]
+        );
+        // Restored, then a whole turn while disconnected (the server clears
+        // the mark when it runs): told.
+        assert_eq!(
+            run(&[(0, restored(9)), (2, off), (50, listed(Idle, 11))]),
+            [60]
+        );
+        // And one seen live.
+        assert_eq!(
+            run(&[
+                (0, restored(9)),
+                (5, listed(Working, 10)),
+                (8, listed(Idle, 11))
+            ]),
+            [18]
+        );
+        // Restored again and again: never.
+        assert_eq!(
+            run(&[(0, restored(9)), (2, off), (50, restored(20))]),
+            [0u64; 0]
+        );
+        // The list reports from a restored session too.
+        let mut hold = RemoteTurnEnd::default();
+        hold.observe(restored(9), Instant::now());
+        assert!(hold.reports());
     }
 
     #[test]

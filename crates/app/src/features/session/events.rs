@@ -253,7 +253,10 @@ impl SessionView {
             effects
         };
         match event["type"].as_str() {
-            Some("agent_start") => self.activity.turn_end.cancel(),
+            Some("agent_start") => {
+                self.activity.turn_end.cancel();
+                self.activity.remote_turn.started();
+            }
             Some("queue_update") => {
                 self.activity.queue = gentle_core::message_queue::parse(event);
             }
@@ -2027,6 +2030,15 @@ mod turn_path_tests {
 
     /// This computer's server lists `s1` as doing `activity`.
     fn list(activity: Option<Activity>, generation: u64, cx: &mut VisualTestContext) {
+        list_entry(activity, generation, false, cx);
+    }
+
+    fn list_entry(
+        activity: Option<Activity>,
+        generation: u64,
+        restored: bool,
+        cx: &mut VisualTestContext,
+    ) {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let theirs = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (ours, _) = listener.accept().unwrap();
@@ -2037,6 +2049,7 @@ mod turn_path_tests {
         let sessions = vec![SessionInfo {
             activity,
             generation: Some(generation),
+            restored,
             ..SessionInfo::named("s1", "agent")
         }];
         cx.update(|_, cx| crate::features::remote::serve_this_machine(connection, sessions, cx));
@@ -2104,6 +2117,68 @@ mod turn_path_tests {
         // The list lags behind: its own end replaces the events' one.
         list(Some(Activity::Working), 3, cx);
         list(Some(Activity::Idle), 4, cx);
+        assert_eq!(pending(&view, cx), (false, true));
+    }
+
+    #[gpui_kit::test]
+    fn a_turn_started_after_a_stop_is_told(cx: &mut TestAppContext) {
+        let (view, cx) = served_tab(cx);
+        list(Some(Activity::Working), 1, cx);
+        // Stopped with a background job: the list stays working.
+        record(&view, json!({"type": "agent_start"}), cx);
+        record(&view, json!({"type": "agent_settled", "aborted": true}), cx);
+        record(&view, json!({"type": "agent_start"}), cx);
+        list(Some(Activity::Idle), 2, cx);
+        assert_eq!(pending(&view, cx), (false, true));
+    }
+
+    #[gpui_kit::test]
+    fn replacing_the_conversation_drops_its_waiting_end_and_a_shifted_page_does_not(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = served_tab(cx);
+        let page = |texts: [&str; 3]| {
+            let messages: Vec<Value> = texts
+                .iter()
+                .map(|text| json!({"role": "user", "content": text}))
+                .collect();
+            json!({"messages": messages, "state": {"sessionId": "a"}, "questions": []})
+        };
+        view.update(cx, |view, cx| {
+            view.apply_snapshot(&page(["a", "b", "c"]), cx)
+        });
+        list(Some(Activity::Working), 1, cx);
+        list(Some(Activity::Idle), 2, cx);
+        view.update(cx, |view, cx| {
+            view.apply_snapshot(&page(["c", "d", "e"]), cx)
+        });
+        assert_eq!(pending(&view, cx), (false, true));
+        // A confirmed switch of conversation.
+        view.update(cx, |view, cx| {
+            let switched = crate::features::session::state::desktop::reads::Applied {
+                switched: true,
+                ..Default::default()
+            };
+            view.apply_reads(switched, cx)
+        });
+        assert_eq!(pending(&view, cx), (false, false));
+    }
+
+    #[gpui_kit::test]
+    fn a_session_restored_by_a_restart_is_not_told_and_a_later_turn_is(cx: &mut TestAppContext) {
+        use crate::features::remote::{MachineState, set_this_machine};
+        let (view, cx) = served_tab(cx);
+        let away = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| set_this_machine(MachineState::Unreachable("gone".into()), cx));
+            cx.run_until_parked();
+        };
+        list(Some(Activity::Working), 1, cx);
+        away(cx);
+        list_entry(Some(Activity::Idle), 9, true, cx);
+        assert_eq!(pending(&view, cx), (false, false));
+        // A whole turn while away again.
+        away(cx);
+        list(Some(Activity::Idle), 11, cx);
         assert_eq!(pending(&view, cx), (false, true));
     }
 }

@@ -748,10 +748,15 @@ impl Machine {
         let Some(info) = listed.filter(|info| !info.hibernated) else {
             return Some(Listing::Gone);
         };
+        let activity = activity_of(info.activity?);
+        let generation = info.generation;
+        // Idle since its server started again (the mark goes when it runs).
+        if info.restored && activity == remote_machines::Activity::Idle {
+            return Some(Listing::Restored { generation });
+        }
         Some(Listing::Session {
-            activity: activity_of(info.activity?),
-            // Brought back after a restart: a new number, but no turn ran.
-            generation: info.generation.filter(|_| !info.restored),
+            activity,
+            generation,
         })
     }
 
