@@ -96,7 +96,7 @@ pub(super) enum Availability {
 }
 
 impl Availability {
-    fn enabled_if(enabled: bool) -> Self {
+    pub(super) fn enabled_if(enabled: bool) -> Self {
         if enabled {
             Self::Enabled
         } else {

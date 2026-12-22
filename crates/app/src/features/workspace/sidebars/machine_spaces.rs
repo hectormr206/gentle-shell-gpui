@@ -15,7 +15,7 @@
 
 use super::super::badge::BadgeTarget;
 use super::super::badge::{Mark, workspace_avatar};
-use super::super::{AddMenu, AddMenuAction, SpaceMenuItem, deferred_item};
+use super::super::{AddMenu, AddMenuAction, SpaceMenuItem, SpaceRow, deferred_item};
 use super::SpaceEntry;
 use super::machines::ListedSession;
 use super::parts::{INDENT, ROW};
@@ -419,27 +419,6 @@ impl MachineSpaces {
             .filter(move |(index, space)| space.machine == machine && Some(*index) != except)
             .map(|(_, space)| space.name.as_str())
     }
-}
-
-/// The items of a machine workspace's right-click menu, in order (`None`: a
-/// separator): a local workspace's, but Project group… (local groups) and
-/// New canvas tab and New tower tab (they run on this computer); Move up /
-/// Move down after Badge…; New terminal tab only with `terminals`.
-pub(super) fn space_menu(terminals: bool) -> Vec<Option<SpaceMenuItem>> {
-    use SpaceMenuItem::*;
-    let mut items = vec![
-        Some(Rename),
-        Some(Badge),
-        Some(MoveUp),
-        Some(MoveDown),
-        None,
-        Some(NewAgentTab),
-    ];
-    if terminals {
-        items.push(Some(NewTerminalTab));
-    }
-    items.extend([None, Some(NewWorkspace), None, Some(Delete)]);
-    items
 }
 
 impl Workspace {
@@ -1440,16 +1419,11 @@ impl Workspace {
                 }),
                 SpaceMenuItem::MoveUp | SpaceMenuItem::MoveDown => {
                     let down = item == SpaceMenuItem::MoveDown;
-                    if !(if down { can_down } else { can_up }) {
-                        return None;
-                    }
                     Rc::new(move |this, _, cx| this.step_machine_space(&machine, &root, down, cx))
                 }
                 SpaceMenuItem::Delete => {
                     Rc::new(move |this, _, cx| this.remove_machine_space(&machine, &root, cx))
                 }
-                // What starts something on the machine waits for it.
-                _ if !connected => return None,
                 SpaceMenuItem::NewAgentTab => {
                     Rc::new(move |_, window, cx| start_agent(&machine, &root, window, cx))
                 }
@@ -1465,8 +1439,10 @@ impl Workspace {
                 SpaceMenuItem::NewWorkspace => Rc::new(move |this, window, cx| {
                     this.pick_machine_space(machine.clone(), name.clone(), window, cx)
                 }),
-                // Not in a machine workspace's menu.
-                _ => return None,
+                // Not offered on a machine workspace.
+                SpaceMenuItem::ProjectGroup
+                | SpaceMenuItem::NewCanvasTab
+                | SpaceMenuItem::NewTowerTab => return None,
             };
             Some(action)
         };
@@ -1475,10 +1451,19 @@ impl Workspace {
             position,
             move |mut menu, window, cx| {
                 menu = menu.min_w(rems(220. / 16.).to_pixels(window.rem_size()));
-                for item in space_menu(terminals) {
-                    menu = match item {
+                let row = SpaceRow::Machine {
+                    terminals,
+                    connected,
+                    can_up,
+                    can_down,
+                };
+                for entry in row.entries() {
+                    menu = match entry {
                         None => menu.separator(),
-                        Some(item) => menu.item(deferred_item(item.item(cx), &weak, action(item))),
+                        Some((item, enabled)) => {
+                            let action = enabled.then(|| action(item)).flatten();
+                            menu.item(deferred_item(item.item(cx), &weak, action))
+                        }
                     };
                 }
                 menu
@@ -2416,8 +2401,22 @@ mod tests {
     /// while the machine offers terminals); New workspace; Delete.
     #[test]
     fn the_right_click_menu_matches_a_local_workspaces() {
-        use super::super::super::SpaceMenuItem::*;
+        use super::super::super::{SpaceMenuItem::*, SpaceRow};
 
+        let lines = |row: SpaceRow| -> Vec<_> {
+            row.entries()
+                .into_iter()
+                .map(|entry| entry.map(|(item, _)| item))
+                .collect()
+        };
+        let machine = |terminals| {
+            lines(SpaceRow::Machine {
+                terminals,
+                connected: true,
+                can_up: true,
+                can_down: true,
+            })
+        };
         let with = [
             Some(Rename),
             Some(Badge),
@@ -2431,12 +2430,34 @@ mod tests {
             None,
             Some(Delete),
         ];
-        assert_eq!(super::space_menu(true), with);
+        assert_eq!(machine(true), with);
         let without: Vec<_> = with
             .into_iter()
             .filter(|item| *item != Some(NewTerminalTab))
             .collect();
-        assert_eq!(super::space_menu(false), without);
+        assert_eq!(machine(false), without);
+        // A local workspace's own lines, unchanged.
+        let local = lines(SpaceRow::Local {
+            project_group: true,
+            can_delete: false,
+        });
+        assert_eq!(
+            local,
+            [
+                Some(Rename),
+                Some(ProjectGroup),
+                Some(Badge),
+                None,
+                Some(NewAgentTab),
+                Some(NewTerminalTab),
+                Some(NewCanvasTab),
+                Some(NewTowerTab),
+                None,
+                Some(NewWorkspace),
+                None,
+                Some(Delete),
+            ]
+        );
     }
 
     /// While its machine is away, the items that start something there
@@ -4740,5 +4761,72 @@ mod tests {
         assert!(!dialog(&mut cx));
         assert_eq!(tab_count(&workspace, &mut cx), tabs);
         assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    // ── A local workspace's menu ─────────────────────────────────────────
+
+    /// Open the first workspace's menu as `from` the sidebar row or the
+    /// chip, pick with `keys`, and say the kinds of its tabs after, and
+    /// whether a dialog or an overlay came up.
+    fn local_menu(
+        cx: &mut TestAppContext,
+        name: &str,
+        sidebar: bool,
+        spaces: usize,
+        keys: &str,
+    ) -> (Vec<crate::shared::pane::PaneKind>, bool, bool) {
+        use super::super::super::menu::WorkspaceMenuSource as From;
+        let (workspace, mut cx, _saved, scratch, _box) = served(cx, name, two_sessions());
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                for n in 1..spaces {
+                    ws.spaces
+                        .push(Space::new(format!("other-{n}"), scratch.0.clone()));
+                }
+                let from = if sidebar {
+                    From::SidebarRow
+                } else {
+                    From::Chip
+                };
+                let at = gpui_kit::point(gpui_kit::px(40.), gpui_kit::px(40.));
+                ws.open_workspace_menu(0, from, at, window, cx);
+            })
+        });
+        draw(&mut cx);
+        cx.simulate_keystrokes(keys);
+        draw(&mut cx);
+        let dialog = dialog(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            let kinds = ws.spaces[0]
+                .tabs
+                .iter()
+                .flat_map(|tab| tab.leaves())
+                .filter_map(|pane| Some(ws.panes.get(&pane)?.item.kind))
+                .collect();
+            (kinds, dialog, ws.overlay.is_some())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_local_workspaces_sidebar_menu_keeps_its_order(cx: &mut TestAppContext) {
+        use crate::shared::pane::PaneKind::{Agent, Terminal};
+        // Rename, Project group…, Badge…, then the new tabs.
+        let agent = local_menu(cx, "menu-a", true, 1, "down down down down enter").0;
+        assert_eq!(agent, [Agent]);
+        let terminal = local_menu(cx, "menu-t", true, 1, "down down down down down enter").0;
+        assert_eq!(terminal, [Terminal]);
+        // The last one that can be picked: New workspace while Delete is
+        // greyed, else Delete.
+        let (_, dialog, overlay) = local_menu(cx, "menu-n", true, 1, "up enter");
+        assert!(overlay && !dialog);
+        let (_, dialog, overlay) = local_menu(cx, "menu-d", true, 2, "up enter");
+        assert!(dialog && !overlay);
+    }
+
+    #[gpui_kit::test]
+    fn a_local_workspaces_chip_menu_has_no_project_group(cx: &mut TestAppContext) {
+        use crate::shared::pane::PaneKind::Agent;
+        let agent = local_menu(cx, "menu-c", false, 1, "down down down enter").0;
+        assert_eq!(agent, [Agent]);
     }
 }

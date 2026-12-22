@@ -4,9 +4,9 @@
 
 use super::session_menu::{RemoteRow, SessionRow, SessionRowAction};
 use super::sidebars::{MachineTarget, row_id, row_item};
+use super::tab_panel::MultiTabMenu;
 use super::*;
 use crate::features::workspaces::MachineItem;
-use crate::shared::language;
 
 /// A drawn row's place in a list that can be reordered.
 #[derive(Clone)]
@@ -27,7 +27,6 @@ impl Place {
 }
 
 /// The selected rows, when any of them is under a machine.
-#[derive(Clone)]
 struct Picked {
     /// Tabs, of any workspace.
     tabs: Vec<usize>,
@@ -120,89 +119,61 @@ impl Workspace {
         let Some(picked) = self.picked(id) else {
             return false;
         };
-        let count = picked.tabs.len() + picked.rows.len();
-        // A shell open nowhere is attached later, so it can't be pinned yet.
-        let can_pin = !picked
-            .rows
-            .iter()
-            .any(|row| matches!(row, MachineTarget::Shell { pane: None, .. }));
-        let pin = !picked.rows.is_empty()
-            || self
-                .spaces
-                .iter()
-                .flat_map(|space| &space.tabs)
-                .any(|tab| !tab.pinned && picked.tabs.contains(&tab.id));
+        let selection = MultiTabMenu {
+            space: self.current,
+            count: picked.tabs.len() + picked.rows.len(),
+            any_unpinned: !picked.rows.is_empty()
+                || self
+                    .spaces
+                    .iter()
+                    .flat_map(|space| &space.tabs)
+                    .any(|tab| !tab.pinned && picked.tabs.contains(&tab.id)),
+            ids: picked.tabs,
+            rows: picked.rows,
+        };
         let weak = cx.entity().downgrade();
         self.open_owned_menu(
             "tab-menu",
             position,
-            move |menu, _, cx| {
-                let line = |key: &'static str| {
-                    format!(
-                        "{} {count} {}",
-                        language::text(cx, key),
-                        language::text(cx, "workspace.tabs.other")
-                    )
-                };
-                let (pin_key, icon) = if pin {
-                    ("workspace.tabs.pin_count.prefix", IconName::Pin)
-                } else {
-                    ("workspace.tabs.unpin_count.prefix", IconName::PinOff)
-                };
-                let (pinned, closed) = (picked.clone(), picked.clone());
-                let (for_pin, for_close) = (weak.clone(), weak.clone());
-                menu.item(
-                    PopupMenuItem::new(line(pin_key))
-                        .icon(Icon::new(icon))
-                        .disabled(!can_pin)
-                        .on_click(move |_, window, cx| {
-                            let _ = for_pin
-                                .update(cx, |this, cx| this.pin_rows(&pinned, pin, window, cx));
-                        }),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new(line("workspace.tabs.close_count.prefix"))
-                        .icon(Icon::new(IconName::X))
-                        .on_click(move |_, window, cx| {
-                            let _ = for_close.update(cx, |this, cx| {
-                                this.close_remote_selection(
-                                    0,
-                                    &closed.tabs,
-                                    &closed.rows,
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }),
-                )
-            },
+            move |menu, _, cx| Self::multi_tab_actions_menu(menu, weak, selection, cx),
             window,
             cx,
         );
         true
     }
 
-    /// Pin, or unpin, every picked row; one with no tab opens to be pinned.
-    fn pin_rows(
+    /// Pin, or unpin, a selection: one of `space`'s tabs alone as ever, else
+    /// each tab where it is, a row with no tab opening to be pinned.
+    pub(super) fn pin_selection(
         &mut self,
-        picked: &Picked,
+        space: usize,
+        ids: Vec<usize>,
+        rows: &[MachineTarget],
         pin: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let own = |id: &usize| {
+            self.spaces
+                .get(space)
+                .is_some_and(|s| s.tabs.iter().any(|tab| tab.id == *id))
+        };
+        if rows.is_empty() && ids.iter().all(own) {
+            self.toggle_selected_tab_pins(space, ids, cx);
+            return;
+        }
         let change: Vec<(usize, usize)> = self
             .spaces
             .iter()
             .enumerate()
             .flat_map(|(space, s)| s.tabs.iter().map(move |tab| (space, tab)))
-            .filter(|(_, tab)| picked.tabs.contains(&tab.id) && tab.pinned != pin)
+            .filter(|(_, tab)| ids.contains(&tab.id) && tab.pinned != pin)
             .map(|(space, tab)| (space, tab.id))
             .collect();
         for (space, id) in change {
             self.toggle_tab_pin(space, id, cx);
         }
-        for target in &picked.rows {
+        for target in rows {
             let pinned = self
                 .target_pane(target, cx)
                 .and_then(|pane| self.pane_location(pane))

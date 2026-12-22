@@ -4,6 +4,7 @@
 //! is drawn in `sidebars/`.
 
 use super::session_menu::{Entry, SessionRow, SessionRowAction};
+use super::sidebars::MachineTarget;
 use super::*;
 use crate::shared::language;
 
@@ -677,7 +678,13 @@ impl Workspace {
             ids,
             any_unpinned,
             count,
+            rows,
         } = selection;
+        // A shell open nowhere is attached later, so it can't be pinned yet.
+        let can_pin = !rows
+            .iter()
+            .any(|row| matches!(row, MachineTarget::Shell { pane: None, .. }));
+        let (pin_rows, close_rows) = (rows.clone(), rows);
         let pin_ids = ids.clone();
         let close_ids = ids;
         let pin = weak.clone();
@@ -698,9 +705,11 @@ impl Workspace {
                 } else {
                     IconName::PinOff
                 }))
-                .on_click(move |_, _, cx| {
+                .disabled(!can_pin)
+                .on_click(move |_, window, cx| {
                     let _ = pin.update(cx, |this, cx| {
-                        this.toggle_selected_tab_pins(space, pin_ids.clone(), cx)
+                        let ids = pin_ids.clone();
+                        this.pin_selection(space, ids, &pin_rows, any_unpinned, window, cx)
                     });
                 }),
         )
@@ -714,7 +723,11 @@ impl Workspace {
             .icon(Icon::new(IconName::X))
             .on_click(move |_, window, cx| {
                 let _ = close.update(cx, |this, cx| {
-                    this.close_selected_tabs(space, close_ids.clone(), window, cx)
+                    if close_rows.is_empty() {
+                        this.close_selected_tabs(space, close_ids.clone(), window, cx)
+                    } else {
+                        this.close_remote_selection(space, &close_ids, &close_rows, window, cx);
+                    }
                 });
             }),
         )
@@ -727,6 +740,8 @@ pub(super) struct MultiTabMenu {
     pub ids: Vec<usize>,
     pub any_unpinned: bool,
     pub count: usize,
+    /// Selected rows under a machine with no tab of their own.
+    pub rows: Vec<MachineTarget>,
 }
 
 /// The tab a [`Workspace::tab_actions_menu`] acts on, and which moves it allows.

@@ -22,10 +22,24 @@ pub(super) struct OpenMenu {
 /// right-click menu) does, once the menu closed.
 pub(super) type AddMenuAction = Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
 
-/// An item of a workspace's right-click menu, local or on another machine:
-/// both show it with the same label and icon.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SpaceMenuItem {
+/// Declares the items and [`SpaceMenuItem::ALL`] from one list, so none can
+/// be left out of a menu. Declaration order is menu order.
+macro_rules! space_menu_items {
+    ($($item:ident),+ $(,)?) => {
+        /// An item of a workspace's right-click menu, local or on another
+        /// machine: both show it with the same label and icon.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) enum SpaceMenuItem {
+            $($item),+
+        }
+
+        impl SpaceMenuItem {
+            const ALL: &[Self] = &[$(Self::$item),+];
+        }
+    };
+}
+
+space_menu_items!(
     Rename,
     ProjectGroup,
     Badge,
@@ -37,9 +51,92 @@ pub(super) enum SpaceMenuItem {
     NewTowerTab,
     NewWorkspace,
     Delete,
+);
+
+/// Which workspace's menu it is.
+#[derive(Clone, Copy)]
+pub(super) enum SpaceRow {
+    /// One of this computer's; `project_group` from its sidebar row.
+    Local {
+        project_group: bool,
+        can_delete: bool,
+    },
+    /// A folder on another machine.
+    Machine {
+        terminals: bool,
+        connected: bool,
+        can_up: bool,
+        can_down: bool,
+    },
+}
+
+impl SpaceRow {
+    pub(super) fn availability(self, item: SpaceMenuItem) -> Availability {
+        use Availability::{Enabled, Hidden};
+        use SpaceMenuItem as I;
+        match self {
+            Self::Local {
+                project_group,
+                can_delete,
+            } => match item {
+                I::Rename | I::Badge | I::NewWorkspace => Enabled,
+                I::NewAgentTab | I::NewTerminalTab | I::NewCanvasTab | I::NewTowerTab => Enabled,
+                I::ProjectGroup if project_group => Enabled,
+                I::ProjectGroup => Hidden,
+                // Local workspaces are dragged to reorder.
+                I::MoveUp | I::MoveDown => Hidden,
+                I::Delete => Availability::enabled_if(can_delete),
+            },
+            Self::Machine {
+                terminals,
+                connected,
+                can_up,
+                can_down,
+            } => match item {
+                I::Rename | I::Badge | I::Delete => Enabled,
+                I::MoveUp => Availability::enabled_if(can_up),
+                I::MoveDown => Availability::enabled_if(can_down),
+                // What starts something on the machine waits for it.
+                I::NewAgentTab | I::NewWorkspace => Availability::enabled_if(connected),
+                I::NewTerminalTab if terminals => Availability::enabled_if(connected),
+                I::NewTerminalTab => Hidden,
+                // Project groups are this computer's; a canvas and Tower run here.
+                I::ProjectGroup | I::NewCanvasTab | I::NewTowerTab => Hidden,
+            },
+        }
+    }
+
+    /// The menu's lines in order, each with whether it can be picked;
+    /// `None`: a separator.
+    pub(super) fn entries(self) -> Vec<Option<(SpaceMenuItem, bool)>> {
+        let mut entries = Vec::new();
+        let mut group = None;
+        for &item in SpaceMenuItem::ALL {
+            let availability = self.availability(item);
+            if availability == Availability::Hidden {
+                continue;
+            }
+            if group.is_some_and(|group| group != item.group()) {
+                entries.push(None);
+            }
+            group = Some(item.group());
+            entries.push(Some((item, availability == Availability::Enabled)));
+        }
+        entries
+    }
 }
 
 impl SpaceMenuItem {
+    /// Items of the same group sit together; a separator parts groups.
+    fn group(self) -> u8 {
+        match self {
+            Self::Rename | Self::ProjectGroup | Self::Badge | Self::MoveUp | Self::MoveDown => 0,
+            Self::NewAgentTab | Self::NewTerminalTab | Self::NewCanvasTab | Self::NewTowerTab => 1,
+            Self::NewWorkspace => 2,
+            Self::Delete => 3,
+        }
+    }
+
     /// Its label and icon, with no action yet.
     pub fn item(self, cx: &App) -> PopupMenuItem {
         let (key, icon) = match self {
@@ -310,44 +407,41 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
-        let rename = weak.clone();
-        let group = weak.clone();
-        let badge = weak.clone();
-        let agent = weak.clone();
-        let terminal = weak.clone();
-        let canvas = weak.clone();
-        let tower = weak.clone();
-        let new_space = weak.clone();
-        let delete = weak;
-        let menu = menu
-            .min_w(rems(220. / 16.).to_pixels(window.rem_size()))
-            .item(
-                SpaceMenuItem::Rename
-                    .item(cx)
-                    .on_click(move |_, window, cx| {
-                        let _ = rename.update(cx, |this, cx| {
-                            this.start_workspace_rename(index, source, window, cx)
-                        });
-                    }),
-            );
-        let menu = if source == WorkspaceMenuSource::SidebarRow {
-            menu.item(
-                SpaceMenuItem::ProjectGroup
-                    .item(cx)
-                    .on_click(move |_, window, cx| {
-                        let _ = group.update(cx, |this, cx| {
-                            this.start_workspace_edit(index, source, true, window, cx);
-                        });
-                    }),
-            )
-        } else {
-            menu
+        let row = SpaceRow::Local {
+            project_group: source == WorkspaceMenuSource::SidebarRow,
+            can_delete,
         };
-        menu.item(
-            SpaceMenuItem::Badge
-                .item(cx)
-                .on_click(move |_, window, cx| {
-                    let _ = badge.update(cx, |this, cx| {
+        let menu = menu.min_w(rems(220. / 16.).to_pixels(window.rem_size()));
+        row.entries().into_iter().fold(menu, |menu, entry| {
+            let Some((item, enabled)) = entry else {
+                return menu.separator();
+            };
+            let line = item.item(cx).disabled(!enabled);
+            let weak = weak.clone();
+            let tab = |line: PopupMenuItem, weak: WeakEntity<Self>, kind: PaneKind| {
+                line.on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.switch_workspace(index, window, cx);
+                        let Some(root) = this.space().map(|s| s.root.clone()) else {
+                            return;
+                        };
+                        this.open_tab(kind, root, None, None, window, cx);
+                    });
+                })
+            };
+            menu.item(match item {
+                SpaceMenuItem::Rename => line.on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.start_workspace_rename(index, source, window, cx)
+                    });
+                }),
+                SpaceMenuItem::ProjectGroup => line.on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.start_workspace_edit(index, source, true, window, cx);
+                    });
+                }),
+                SpaceMenuItem::Badge => line.on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
                         // Open the picker where the menu was.
                         if let Some(position) = this.open_menu.as_ref().map(|m| m.position) {
                             this.open_badge_picker(
@@ -359,52 +453,11 @@ impl Workspace {
                         }
                     });
                 }),
-        )
-        .separator()
-        .item(
-            SpaceMenuItem::NewAgentTab
-                .item(cx)
-                .on_click(move |_, window, cx| {
-                    let _ = agent.update(cx, |this, cx| {
-                        this.switch_workspace(index, window, cx);
-                        let Some(root) = this.space().map(|s| s.root.clone()) else {
-                            return;
-                        };
-                        this.open_tab(PaneKind::Agent, root, None, None, window, cx);
-                    });
-                }),
-        )
-        .item(
-            SpaceMenuItem::NewTerminalTab
-                .item(cx)
-                .on_click(move |_, window, cx| {
-                    let _ = terminal.update(cx, |this, cx| {
-                        this.switch_workspace(index, window, cx);
-                        let Some(root) = this.space().map(|s| s.root.clone()) else {
-                            return;
-                        };
-                        this.open_tab(PaneKind::Terminal, root, None, None, window, cx);
-                    });
-                }),
-        )
-        .item(
-            SpaceMenuItem::NewCanvasTab
-                .item(cx)
-                .on_click(move |_, window, cx| {
-                    let _ = canvas.update(cx, |this, cx| {
-                        this.switch_workspace(index, window, cx);
-                        let Some(root) = this.space().map(|s| s.root.clone()) else {
-                            return;
-                        };
-                        this.open_tab(PaneKind::Canvas, root, None, None, window, cx);
-                    });
-                }),
-        )
-        .item(
-            SpaceMenuItem::NewTowerTab
-                .item(cx)
-                .on_click(move |_, window, cx| {
-                    let _ = tower.update(cx, |this, cx| {
+                SpaceMenuItem::NewAgentTab => tab(line, weak, PaneKind::Agent),
+                SpaceMenuItem::NewTerminalTab => tab(line, weak, PaneKind::Terminal),
+                SpaceMenuItem::NewCanvasTab => tab(line, weak, PaneKind::Canvas),
+                SpaceMenuItem::NewTowerTab => line.on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
                         // Gentle Tower is one tab per window: an open one
                         // is revealed wherever it is; only a new one opens
                         // in this workspace.
@@ -415,27 +468,18 @@ impl Workspace {
                         this.open_tower(window, cx);
                     });
                 }),
-        )
-        .separator()
-        .item(
-            SpaceMenuItem::NewWorkspace
-                .item(cx)
-                .on_click(move |_, window, cx| {
-                    let _ =
-                        new_space.update(cx, |this, cx| this.open_workspace_switcher(window, cx));
+                SpaceMenuItem::NewWorkspace => line.on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| this.open_workspace_switcher(window, cx));
                 }),
-        )
-        .separator()
-        .item(
-            SpaceMenuItem::Delete
-                .item(cx)
-                .disabled(!can_delete)
-                .on_click(move |_, window, cx| {
-                    let _ = delete.update(cx, |this, cx| {
+                SpaceMenuItem::Delete => line.on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
                         this.confirm_delete_workspace(index, window, cx)
                     });
                 }),
-        )
+                // Not offered on a local workspace.
+                SpaceMenuItem::MoveUp | SpaceMenuItem::MoveDown => line,
+            })
+        })
     }
 
     /// Right-click on a tab: on one of a 2+ selection, Pin/Unpin and Close
@@ -462,6 +506,7 @@ impl Workspace {
                     .any(|t| !t.pinned && ids.contains(&t.id)),
                 count: ids.len(),
                 ids,
+                rows: Vec::new(),
             };
             self.open_owned_menu(
                 "tab-menu",
