@@ -416,8 +416,10 @@ impl Workspace {
                         self.reveal_pane(pane, window, cx);
                         self.close_pane_now(pane, window, cx);
                     }
-                    // Left running, it stays listed.
-                    None if choice == RemoteTabClose::Leave => {}
+                    // Left running, another machine's stays listed; this
+                    // computer's ends, as its × does.
+                    None if choice == RemoteTabClose::Leave
+                        && at.machine != gentle_core::remote_machines::THIS_MACHINE => {}
                     None => end_listed(at, window, cx),
                 },
                 // A shell is no agent: it ends as its × does, unless the

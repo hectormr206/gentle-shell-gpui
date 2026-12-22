@@ -4829,4 +4829,45 @@ mod tests {
         let agent = local_menu(cx, "menu-c", false, 1, "down down down enter").0;
         assert_eq!(agent, [Agent]);
     }
+
+    /// A remembered Leave is about other machines: this computer's detached
+    /// session in the selection still ends, as its own × ends it.
+    #[gpui_kit::test]
+    fn a_remembered_leave_still_ends_this_computers_listed_session(cx: &mut TestAppContext) {
+        use std::io::BufRead as _;
+
+        let (workspace, mut cx, saved, _scratch, received) =
+            served(cx, "here-leave", two_sessions());
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let here =
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Unix(ours), "here".into())
+                .unwrap();
+        let (out, received_here) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(message) = serde_json::from_str(&line) {
+                    let _ = out.send(message);
+                }
+            }
+        });
+        cx.update(|_, cx| remote::serve_this_machine(here, vec![listed("mine", None)], cx));
+        remember(&mut cx, CloseChoice::Leave);
+        draw(&mut cx);
+        // This computer's detached rows aren't selectable: both are handed in.
+        let mine = remote::SessionRef {
+            machine: gentle_core::remote_machines::THIS_MACHINE.into(),
+            ..session_at(&saved, "mine")
+        };
+        let rows = [mine, session_at(&saved, "second")].map(super::super::MachineTarget::Session);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.close_remote_selection(0, &[], &rows, window, cx);
+            })
+        });
+        draw(&mut cx);
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+        let (close, _) = sent(&received_here, "close");
+        assert_eq!(close["session"], "mine");
+    }
 }
