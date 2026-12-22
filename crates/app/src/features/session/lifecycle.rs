@@ -961,6 +961,14 @@ impl SessionView {
 }
 
 impl SessionView {
+    /// Follow `session`, a played connection, as this tab's backend: for
+    /// tests that read what the tab sends its machine.
+    #[cfg(all(test, unix))]
+    pub(crate) fn attach_played(&mut self, session: std::sync::Arc<pi_rpc::remote::RemoteSession>) {
+        self.backend.started = true;
+        self.backend.status = BackendStatus::Ready(Link::Remote(session));
+    }
+
     /// Run `spec` as this tab's backend, its records applied as `start`
     /// applies a resolved one's: for tests with a stand-in backend.
     #[cfg(all(test, unix))]

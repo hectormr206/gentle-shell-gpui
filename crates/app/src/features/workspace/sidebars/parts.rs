@@ -13,6 +13,20 @@ pub(super) const ROW: f32 = 26.;
 /// the tab's icon lines up with the workspace's badge.
 pub(super) const INDENT: f32 = 22.;
 
+/// What a row's × does.
+pub(super) type RowClose = Box<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
+
+/// What sets a session row apart from another drawn alike.
+pub(super) struct RowChrome {
+    pub id: ElementId,
+    pub tip: SharedString,
+    pub icon: Icon,
+    pub close_id: ElementId,
+    pub close_selector: String,
+    pub close_tip: SharedString,
+    pub close: RowClose,
+}
+
 impl Workspace {
     /// The navigator's own compact/expand control, mirroring the right rail.
     pub(super) fn sidebar_compact_button(
@@ -163,8 +177,6 @@ impl Workspace {
         indent: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tip = tab.tooltip(cx);
-        let selected = self.is_tab_selected(tab.space, tab.id);
         let id = tab.id;
         let close_tip: SharedString = format!(
             "{} \"{}\"",
@@ -172,11 +184,39 @@ impl Workspace {
             tab.title
         )
         .into();
-        let row = h_flex()
-            .id(SharedString::from(format!(
-                "sidebar-tab-{}-{}",
-                tab.space, tab.index
-            )))
+        let chrome = RowChrome {
+            id: SharedString::from(format!("sidebar-tab-{}-{}", tab.space, tab.index)).into(),
+            tip: tab.tooltip(cx),
+            icon: Self::tab_icon(tab),
+            close_id: ("sidebar-close-tab", id).into(),
+            close_selector: format!("sidebar-close-tab-{}-{}", tab.space, tab.index),
+            close_tip,
+            close: Box::new(move |this, window, cx| this.close_tab_by_id(id, window, cx)),
+        };
+        let row = self.row_chrome(tab, indent, chrome, cx);
+        self.tab_row_behavior(row, tab, cx)
+    }
+
+    /// A session row as drawn, with no behavior but its ×.
+    pub(super) fn row_chrome(
+        &self,
+        tab: &TabEntry,
+        indent: f32,
+        chrome: RowChrome,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let RowChrome {
+            id,
+            tip,
+            icon,
+            close_id,
+            close_selector,
+            close_tip,
+            close,
+        } = chrome;
+        let selected = self.is_tab_selected(tab.space, tab.id);
+        h_flex()
+            .id(id)
             .group("sidebar-tab")
             .relative()
             .child(self.track_tab_row(tab.id, TabListKind::Accordion))
@@ -214,7 +254,7 @@ impl Workspace {
                         .bg(ui::petal()),
                 )
             })
-            .child(Self::tab_icon(tab))
+            .child(icon)
             .child(self.tab_title(
                 tab,
                 ui::SIDEBAR_TEXT_SIZE,
@@ -249,7 +289,8 @@ impl Workspace {
             })
             .child(
                 div()
-                    .id(("sidebar-close-tab", id))
+                    .id(close_id)
+                    .debug_selector(move || close_selector.clone())
                     .role(Role::Button)
                     .aria_label(close_tip.clone())
                     .flex_none()
@@ -272,12 +313,11 @@ impl Workspace {
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.close_tab_by_id(id, window, cx);
+                        close(this, window, cx);
                     }))
                     .child(Icon::new(IconName::X).xsmall())
                     .test_support(),
-            );
-        self.tab_row_behavior(row, tab, cx)
+            )
     }
 
     /// Individual panes under a split tab, including restored placeholders.

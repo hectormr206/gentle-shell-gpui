@@ -11,7 +11,7 @@
 //! opening it gives a tab attached to it and its × stops it.
 
 use super::machine_spaces::MachineList;
-use super::parts::{INDENT, ROW};
+use super::parts::{INDENT, ROW, RowChrome};
 use super::*;
 use crate::features::remote::{
     self, MachineState, SavedMachine, SessionRef, StartTerminal, TerminalInfo,
@@ -19,6 +19,10 @@ use crate::features::remote::{
 use crate::features::terminal::{INITIAL_GRID, TerminalView};
 use crate::features::workspaces::MachineItem;
 use gentle_core::remote_machines::{self as machines, Placement, SessionStatus, Tone};
+
+/// A session row's indent under its machine: its icon lines up with a
+/// terminal row's.
+const MACHINE_ROW_INDENT: f32 = 2.;
 
 /// Whether this computer's folders compare without case: its own file
 /// system doesn't tell `Repo` from `repo` apart. Another machine's folders
@@ -1019,11 +1023,29 @@ impl Workspace {
         pane.session.as_ref()?.read(cx).remote_session().cloned()
     }
 
-    /// One of a machine's sessions as a 26 px row: bright while a tab
-    /// follows it, with what its agent does (working, waiting for you,
-    /// stopped). A click shows that tab, or opens one; its × ends the
-    /// session on that machine. One of this machine's, detached (`folder`:
-    /// where it runs), shows it has no tab.
+    /// The tab listed as `at`'s own row: the one whose focused pane follows
+    /// it, by workspace and tab index.
+    pub(in super::super) fn session_tab(
+        &self,
+        at: &SessionRef,
+        cx: &App,
+    ) -> Option<(usize, usize)> {
+        let pane = self.remote_session_pane(&at.machine, &at.session, cx)?;
+        let (space, index) = self.pane_location(pane)?;
+        let state = &self.spaces[space].tabs[index].state;
+        let TabState::Built { focused, .. } = state else {
+            return None;
+        };
+        (*focused == pane && self.tab_machine(state, cx).is_some()).then_some((space, index))
+    }
+
+    /// One of a machine's sessions as a row. One with its own tab is that
+    /// tab's row, drawn and wired as under a workspace. Any other draws the
+    /// same chrome; a click opens it, its menu acts as [`session_menu`] says,
+    /// and its × ends it, or closes the pane that follows it. One of this
+    /// machine's, detached (`folder`: where it runs), shows it has no tab.
+    ///
+    /// [`session_menu`]: super::super::session_menu
     pub(super) fn remote_session_row(
         &self,
         key: String,
@@ -1032,11 +1054,40 @@ impl Workspace {
         folder: Option<&str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let pane = self.remote_session_pane(&at.machine, &at.session, cx);
-        let open = pane.is_some();
-        let shown = pane.is_some()
-            && pane == self.focused_pane()
-            && self.selected_machine.as_deref() == Some(at.machine.as_str());
+        let tone = status.as_ref().map(|status| status.tone);
+        let selector = format!("sidebar-remote-session-{key}");
+        let entry = self.session_tab(&at, cx).and_then(|(space, index)| {
+            let mut entry = self.all_tab_entries(space, cx).into_iter().nth(index)?;
+            entry.shown = space == self.current
+                && self.spaces[space].active == index
+                && self.selected_machine.as_deref() == Some(at.machine.as_str());
+            Some(entry)
+        });
+        if let Some(mut entry) = entry {
+            // Its name as the machine lists it, or one just given here.
+            entry.title = self
+                .remote_session_pane(&at.machine, &at.session, cx)
+                .and_then(|pane| self.panes.get(&pane)?.session.as_ref())
+                .and_then(|view| view.read(cx).chosen_name())
+                .map_or_else(|| at.title.clone(), str::to_string)
+                .into();
+            // What its machine says it does, heard before the tab attaches.
+            entry.running |= tone == Some(Tone::Working);
+            entry.needs_you |= tone == Some(Tone::Waiting);
+            entry.failed |= tone == Some(Tone::Error);
+            entry.asleep |= tone == Some(Tone::Asleep);
+            entry.under_machine = Some(at);
+            return div()
+                .flex_none()
+                .w_full()
+                .debug_selector(move || selector.clone())
+                .child(self.tab_row(&entry, MACHINE_ROW_INDENT, cx))
+                .into_any_element();
+        }
+
+        let open = self
+            .remote_session_pane(&at.machine, &at.session, cx)
+            .is_some();
         let what = status
             .as_ref()
             .map(|status| format!(" · {}", status.detail))
@@ -1055,16 +1106,6 @@ impl Workspace {
         )
         .replace("{}", &named)
         .into();
-        // The same slot as a tab's: a spinner while it works, an amber dot
-        // while it waits for you, a red one once it stopped failing.
-        let indicator = match status.as_ref().map(|status| status.tone) {
-            Some(Tone::Working) => super::expanded_agent_status(true, false, cx.reduce_motion()),
-            Some(Tone::Waiting) => super::expanded_agent_status(false, true, cx.reduce_motion()),
-            Some(Tone::Error) => Some(super::failed_agent_status()),
-            Some(Tone::Asleep) => Some(super::asleep_agent_status()),
-            Some(Tone::Quiet) | None => None,
-        };
-        let title = at.title.clone();
         let close_tip: SharedString = match folder {
             Some(_) => {
                 language::text(cx, "workspace.sidebar.detached_stop").replace("{}", &at.title)
@@ -1074,91 +1115,68 @@ impl Workspace {
                 .replace("{machine}", &at.machine_name),
         }
         .into();
-        let (machine, session) = (at.machine.clone(), at.session.clone());
+        // No tab: nothing selects, pins or renames this entry in place.
+        let entry = TabEntry {
+            space: usize::MAX,
+            index: 0,
+            id: usize::MAX,
+            pane: None,
+            title: at.title.clone().into(),
+            kind: crate::shared::pane::PaneKind::Agent,
+            shown: false,
+            pinned: false,
+            running: tone == Some(Tone::Working),
+            needs_you: tone == Some(Tone::Waiting),
+            failed: tone == Some(Tone::Error),
+            asleep: tone == Some(Tone::Asleep),
+            panes: 1,
+            todo: None,
+            under_machine: None,
+        };
+        let working = entry.running || entry.needs_you;
+        let title = entry.title.clone();
+        let close_at = at.clone();
+        let chrome = RowChrome {
+            id: SharedString::from(selector.clone()).into(),
+            tip,
+            icon: match folder {
+                Some(_) => Icon::new(IconName::Unlink).small().text_color(entry.tone()),
+                None => Self::tab_icon(&entry),
+            },
+            close_id: SharedString::from(format!("sidebar-close-remote-session-{key}")).into(),
+            close_selector: format!("sidebar-close-remote-session-{key}"),
+            close_tip,
+            close: Box::new(move |this, window, cx| {
+                this.close_session_row(close_at.clone(), working, window, cx)
+            }),
+        };
         // Another machine's session: dragged onto one of its workspaces.
         let dragged = folder
             .is_none()
-            .then(|| (machine.clone(), MachineItem::Session(session.clone())));
-        let selector = format!("sidebar-remote-session-{key}");
-        h_flex()
-            .id(SharedString::from(selector.clone()))
+            .then(|| (at.machine.clone(), MachineItem::Session(at.session.clone())));
+        let menu_at = at.clone();
+        self.row_chrome(&entry, MACHINE_ROW_INDENT, chrome, cx)
             .debug_selector(move || selector.clone())
             .role(Role::Button)
             .aria_label(title.clone())
-            .aria_toggled(shown.into())
-            .flex_none()
-            .w_full()
-            .h(rems(ROW / 16.))
-            // The padding a terminal's row has, so their icons line up.
-            .px_2()
-            .gap_1p5()
-            .rounded_md()
-            .group("sidebar-remote-session")
+            .aria_toggled(false.into())
             .cursor_pointer()
-            .when(shown, |d| d.bg(ui::raised()))
-            .when(!shown, |d| d.hover(|d| d.bg(ui::surface_hover())))
-            .when(!self.popups_open(), |d| {
-                d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.on_open_remote_session(&remote::OpenSession(at.clone()), window, cx)
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_session_menu(menu_at.clone(), working, event.position, window, cx);
+                }),
+            )
             .map(|d| match dragged {
-                Some((machine, item)) => Self::drag_machine_item(d, machine, item, title.clone()),
+                Some((machine, item)) => Self::drag_machine_item(d, machine, item, title),
                 None => d,
             })
-            .child(
-                // An agent's session: the icon a local agent's tab shows.
-                Icon::new(if folder.is_some() {
-                    IconName::Unlink
-                } else {
-                    crate::shared::pane::PaneKind::Agent.icon()
-                })
-                .xsmall()
-                .text_color(if open { ui::fg() } else { ui::muted() }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(rems(ui::SIDEBAR_TEXT_SIZE / 16.))
-                    .text_color(if open { ui::fg() } else { ui::muted() })
-                    .child(title),
-            )
-            .children(indicator)
-            .child(
-                div()
-                    .id(SharedString::from(format!(
-                        "sidebar-close-remote-session-{key}"
-                    )))
-                    .role(Role::Button)
-                    .aria_label(close_tip.clone())
-                    .flex_none()
-                    .size(rems(18. / 16.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_md()
-                    .text_color(ui::faint())
-                    // The same space in every row, shown on hover.
-                    .when(!shown, |d| {
-                        d.invisible()
-                            .group_hover("sidebar-remote-session", |s| s.visible())
-                    })
-                    .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
-                    .tooltip(move |window, cx| Tooltip::new(close_tip.clone()).build(window, cx))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |_, _, window, cx| {
-                        cx.stop_propagation();
-                        if let Err(why) = remote::close_session(&machine, &session, None, cx) {
-                            window.push_notification(Notification::error(why), cx);
-                        }
-                    }))
-                    .child(Icon::new(IconName::X).xsmall())
-                    .test_support(),
-            )
             .test_support()
+            .into_any_element()
     }
 }
 

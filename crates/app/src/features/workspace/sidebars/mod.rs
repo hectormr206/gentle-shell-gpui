@@ -80,6 +80,9 @@ pub(super) struct TabEntry {
     pub panes: usize,
     /// Its agent's task list (drawn while Progress on tab is on).
     pub todo: Option<crate::features::session::TodoBrief>,
+    /// The session this row lists under its machine: the row drags as that
+    /// machine's item and keeps the machine's order.
+    pub under_machine: Option<crate::features::remote::SessionRef>,
 }
 
 impl TabEntry {
@@ -476,9 +479,33 @@ impl Workspace {
         let Some(space) = self.spaces.get(index) else {
             return Vec::new();
         };
+        // Another machine's tabs list under it, not here; `entries` stays
+        // indexed by tab, as the display order reads it.
+        let mut entries: Vec<Option<TabEntry>> = self
+            .all_tab_entries(index, cx)
+            .into_iter()
+            .map(Some)
+            .collect();
+        for (entry, tab) in entries.iter_mut().zip(&space.tabs) {
+            if self.tab_machine(&tab.state, cx).is_some() {
+                *entry = None;
+            }
+        }
+        self.tab_display_order(index, cx)
+            .into_iter()
+            .filter_map(|i| entries.get_mut(i)?.take())
+            .collect()
+    }
+
+    /// Every tab of workspace `index` as a row, in tab order, the ones listed
+    /// under a machine included.
+    pub(super) fn all_tab_entries(&self, index: usize, cx: &App) -> Vec<TabEntry> {
+        let Some(space) = self.spaces.get(index) else {
+            return Vec::new();
+        };
         let current = index == self.current && self.selected_machine.is_none();
         let failed = self.failed_here(cx);
-        let mut entries: Vec<Option<TabEntry>> = space
+        space
             .tabs
             .iter()
             .enumerate()
@@ -504,6 +531,7 @@ impl Workspace {
                             asleep: self.tab_asleep(tab, cx),
                             panes: saved.layout.len(),
                             todo: None,
+                            under_machine: None,
                         }
                     }
                     TabState::Built { tree, focused, .. } => {
@@ -534,22 +562,11 @@ impl Workspace {
                             asleep: self.tab_asleep(tab, cx),
                             panes: leaves.len(),
                             todo: self.tab_todo(tab),
+                            under_machine: None,
                         }
                     }
                 }
             })
-            .map(Some)
-            .collect();
-        // Another machine's tabs list under it, not here; `entries` stays
-        // indexed by tab, as the display order reads it.
-        for (entry, tab) in entries.iter_mut().zip(&space.tabs) {
-            if self.tab_machine(&tab.state, cx).is_some() {
-                *entry = None;
-            }
-        }
-        self.tab_display_order(index, cx)
-            .into_iter()
-            .filter_map(|i| entries.get_mut(i)?.take())
             .collect()
     }
 
@@ -638,7 +655,8 @@ impl Workspace {
             pinned: tab.pinned,
             can_up: index > 0 && tabs[index - 1].pinned == tab.pinned,
             can_down: index + 1 < tabs.len() && tabs[index + 1].pinned == tab.pinned,
-            compact: false,
+            // No Move up / Move down under a machine: its list's order rules.
+            compact: tab.under_machine.is_some(),
             on_server: self.tab_runs_on_server(&tabs[index], cx),
         };
         // The menu works on any tab, built or not, in any workspace; Rename
@@ -650,14 +668,22 @@ impl Workspace {
                 this.open_tab_menu(actions, event.position, window, cx);
             }),
         );
-        let row = row.on_drag(
-            TabDrag {
-                tab: id,
-                title: tab.title.clone(),
-            },
-            |drag, _, _, cx| cx.new(|_| DragChip(drag.title.clone())),
-        );
-        if space == self.current {
+        let row = match &tab.under_machine {
+            Some(at) => Self::drag_machine_item(
+                row,
+                at.machine.clone(),
+                crate::features::workspaces::MachineItem::Session(at.session.clone()),
+                tab.title.clone(),
+            ),
+            None => row.on_drag(
+                TabDrag {
+                    tab: id,
+                    title: tab.title.clone(),
+                },
+                |drag, _, _, cx| cx.new(|_| DragChip(drag.title.clone())),
+            ),
+        };
+        if space == self.current && tab.under_machine.is_none() {
             row.drag_over::<TabDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
                 .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
                     this.move_tab(drag.tab, index, cx);

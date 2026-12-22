@@ -13,6 +13,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::DialogFooter;
 
 use super::*;
+use crate::features::remote::SessionRef;
 use crate::shared::language;
 use crate::shared::themes;
 
@@ -46,6 +47,23 @@ pub fn set_choice(choice: RemoteTabClose, cx: &mut App) {
         eprintln!(
             "gentle-shell-gpui: could not save what closing another machine's tab does: {err}"
         );
+    }
+}
+
+/// What to do with the answer to the close question.
+type Answer = Rc<dyn Fn(&mut Workspace, RemoteTabClose, &mut Window, &mut Context<Workspace>)>;
+
+/// Remember `answer` for the next close, when it is one.
+fn remember_choice(answer: RemoteTabClose, cx: &mut App) {
+    if matches!(answer, RemoteTabClose::End | RemoteTabClose::Leave) {
+        set_choice(answer, cx);
+    }
+}
+
+/// End listed session `at` on its machine.
+fn end_listed(at: &SessionRef, window: &mut Window, cx: &mut App) {
+    if let Err(why) = crate::features::remote::close_session(&at.machine, &at.session, None, cx) {
+        window.push_notification(Notification::error(why), cx);
     }
 }
 
@@ -137,8 +155,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if remember && matches!(answer, RemoteTabClose::End | RemoteTabClose::Leave) {
-            set_choice(answer, cx);
+        if remember {
+            remember_choice(answer, cx);
         }
         let Some(index) = self
             .spaces
@@ -154,6 +172,82 @@ impl Workspace {
         self.close_tab_after_checks(space, index, unsaved, busy, window, cx);
     }
 
+    /// The × of a session row under a machine: a session open as a tab closes
+    /// as that tab does; a listed one at work asks first; an idle one ends.
+    pub(super) fn close_session_row(
+        &mut self,
+        at: SessionRef,
+        working: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pane) = self.remote_session_pane(&at.machine, &at.session, cx)
+            && let Some((space, index)) = self.pane_location(pane)
+        {
+            let tab = &self.spaces[space].tabs[index];
+            if tab.state.len() == 1 {
+                self.close_tab_by_id(tab.id, window, cx);
+            } else {
+                self.close_session_pane(pane, window, cx);
+            }
+            return;
+        }
+        // One of this machine's stops at once, as it always has.
+        let here = at.machine == gentle_core::remote_machines::THIS_MACHINE;
+        if here || !working || choice(cx) == RemoteTabClose::End {
+            end_listed(&at, window, cx);
+            return;
+        }
+        let (title, machine) = (at.title.clone(), at.machine_name.clone());
+        let answer = move |_: &mut Self,
+                           answer: RemoteTabClose,
+                           window: &mut Window,
+                           cx: &mut Context<Self>| {
+            // Left running, it stays listed: nothing to do.
+            if answer == RemoteTabClose::End {
+                end_listed(&at, window, cx);
+            }
+        };
+        self.remote_close_dialog(title, machine, Rc::new(answer), window, cx);
+    }
+
+    /// Close the split pane following a session: only it, its neighbours
+    /// stay, asking first where its tab would.
+    fn close_session_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        // A pane closes in the shown workspace.
+        self.reveal_pane(pane, window, cx);
+        let Some(agent) = self.pane_agent(pane, cx) else {
+            return;
+        };
+        if !agent.read(cx).close_needs_asking(cx) {
+            self.close_pane(pane, window, cx);
+            return;
+        }
+        let title = self.pane_title(pane).to_string();
+        let machine = agent
+            .read(cx)
+            .remote_machine()
+            .unwrap_or_default()
+            .to_string();
+        let settle = move |this: &mut Self,
+                           answer: RemoteTabClose,
+                           window: &mut Window,
+                           cx: &mut Context<Self>| {
+            agent.update(cx, |agent, _| match answer {
+                RemoteTabClose::End => agent.end_on_close(),
+                RemoteTabClose::Leave => agent.leave_running(),
+                RemoteTabClose::Ask => {}
+            });
+            this.close_pane(pane, window, cx);
+        };
+        match choice(cx) {
+            RemoteTabClose::Ask => {
+                self.remote_close_dialog(title, machine, Rc::new(settle), window, cx)
+            }
+            answer => settle(self, answer, window, cx),
+        }
+    }
+
     /// "Close “<tab>”?" over the workspace: leave the agent running on its
     /// machine (the safe primary), end it there (destructive), or cancel.
     /// The checkbox remembers the answer for other machines.
@@ -163,6 +257,26 @@ impl Workspace {
         id: usize,
         title: String,
         machine: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answer = move |this: &mut Self,
+                           answer: RemoteTabClose,
+                           window: &mut Window,
+                           cx: &mut Context<Self>| {
+            // Already saved by the dialog.
+            this.answer_remote_tab_close(space, id, answer, false, window, cx);
+        };
+        self.remote_close_dialog(title, machine, Rc::new(answer), window, cx);
+    }
+
+    /// The question itself, over tab or session `title`, running on
+    /// `machine`; `answer` runs with what was chosen.
+    fn remote_close_dialog(
+        &mut self,
+        title: String,
+        machine: String,
+        answer: Answer,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -176,6 +290,7 @@ impl Workspace {
             let end = language::text(cx, "workspace.remote_close.end").replace("{}", &machine);
             let cancel = language::text(cx, "workspace.remote_close.cancel");
             let (leaving, ending) = (this.clone(), this.clone());
+            let (leave_answer, end_answer) = (answer.clone(), answer.clone());
             let (leave_remember, end_remember) = (remember.clone(), remember.clone());
             alert
                 .title(title)
@@ -211,16 +326,11 @@ impl Workspace {
                                 .label(leave)
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
-                                    let remembered = leave_remember.get();
+                                    if leave_remember.get() {
+                                        remember_choice(RemoteTabClose::Leave, cx);
+                                    }
                                     let _ = leaving.update(cx, |this, cx| {
-                                        this.answer_remote_tab_close(
-                                            space,
-                                            id,
-                                            RemoteTabClose::Leave,
-                                            remembered,
-                                            window,
-                                            cx,
-                                        );
+                                        leave_answer(this, RemoteTabClose::Leave, window, cx);
                                     });
                                 }),
                         )
@@ -230,16 +340,11 @@ impl Workspace {
                                 .label(end)
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
-                                    let remembered = end_remember.get();
+                                    if end_remember.get() {
+                                        remember_choice(RemoteTabClose::End, cx);
+                                    }
                                     let _ = ending.update(cx, |this, cx| {
-                                        this.answer_remote_tab_close(
-                                            space,
-                                            id,
-                                            RemoteTabClose::End,
-                                            remembered,
-                                            window,
-                                            cx,
-                                        );
+                                        end_answer(this, RemoteTabClose::End, window, cx);
                                     });
                                 }),
                         )

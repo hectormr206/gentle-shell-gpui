@@ -867,10 +867,32 @@ impl SessionView {
     /// machine's session, else [`Self::named_title`], else the folder.
     pub fn title(&self) -> String {
         if let Some(at) = &self.remote {
-            return format!("{} · {}", at.title, at.machine_name);
+            return format!("{} · {}", self.remote_name(&at.title), at.machine_name);
         }
         self.named_title()
             .unwrap_or_else(|| ui::split_path(&self.cwd).1)
+    }
+
+    /// Another machine's session's name: the one given here or by its agent,
+    /// else `listed`, what its machine lists it as.
+    fn remote_name<'a>(&'a self, listed: &'a str) -> &'a str {
+        self.chosen_name()
+            .or(self.session_name.as_deref())
+            .unwrap_or(listed)
+    }
+
+    /// A name given here that its agent hasn't answered yet.
+    pub(crate) fn chosen_name(&self) -> Option<&str> {
+        self.pending_name.shown(self.conversation)
+    }
+
+    /// What the rename field starts with: the tab's title, without the
+    /// machine another machine's session is marked with.
+    pub(crate) fn rename_value(&self) -> String {
+        match &self.remote {
+            Some(at) => self.remote_name(&at.title).to_string(),
+            None => self.title(),
+        }
     }
 
     /// What the conversation is about, when something says so: a name given

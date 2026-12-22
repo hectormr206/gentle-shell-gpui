@@ -28,11 +28,10 @@ impl Workspace {
         else {
             return;
         };
-        if self.panes.get(&pane).is_none_or(|p| p.session.is_none()) {
+        let Some(title) = self.rename_value(pane, cx) else {
             return;
-        }
+        };
         self.finish_tab_rename(false, window, cx);
-        let title = self.pane_title(pane).to_string();
         let len = title.len();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
         let subscription = cx.subscribe_in(
@@ -58,6 +57,13 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The name `pane`'s rename field starts with; `None` for a pane that is
+    /// no agent.
+    fn rename_value(&self, pane: PaneId, cx: &App) -> Option<String> {
+        let session = self.panes.get(&pane)?.session.as_ref()?;
+        Some(session.read(cx).rename_value())
+    }
+
     pub(super) fn cancel_tab_rename(
         &mut self,
         _: &Escape,
@@ -81,6 +87,7 @@ impl Workspace {
         let focused = rename.input.focus_handle(cx).is_focused(window);
         let name = rename.input.read(cx).value().trim().to_string();
         cx.notify();
+        let shown = self.rename_value(rename.pane, cx);
         let Some(pane) = self.panes.get(&rename.pane) else {
             return;
         };
@@ -91,7 +98,7 @@ impl Workspace {
         }
         if commit
             && !name.is_empty()
-            && name != pane.title
+            && shown.as_ref() != Some(&name)
             && let Some(session) = pane.session.clone()
         {
             session.update(cx, |s, cx| s.rename(name, cx));

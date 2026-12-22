@@ -3398,4 +3398,319 @@ mod tests {
             );
         });
     }
+
+    use gpui_kit::component::WindowExt as _;
+
+    // ── Session rows: rename, menu and close, as a local agent's row ─────
+
+    /// Two sessions of one folder of `box`, so a row the first click moves
+    /// has a neighbour that could take the second.
+    fn two_sessions() -> Vec<SessionInfo> {
+        vec![
+            listed("first", Some("/srv/x")),
+            listed("second", Some("/srv/x")),
+        ]
+    }
+
+    const SECOND: &str = "sidebar-remote-session-0-0-1";
+
+    fn center(
+        cx: &mut VisualTestContext,
+        selector: &'static str,
+    ) -> gpui_kit::Point<gpui_kit::Pixels> {
+        cx.debug_bounds(selector).expect(selector).center()
+    }
+
+    /// Press and release `button` at `position`, as click `click_count`.
+    fn press(
+        cx: &mut VisualTestContext,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        button: gpui_kit::MouseButton,
+        click_count: usize,
+    ) {
+        cx.simulate_event(gpui_kit::MouseDownEvent {
+            button,
+            position,
+            modifiers: gpui_kit::Modifiers::none(),
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui_kit::MouseUpEvent {
+            button,
+            position,
+            modifiers: gpui_kit::Modifiers::none(),
+            click_count,
+        });
+        draw(cx);
+    }
+
+    /// Both clicks of a double click on `selector`, at the same place: the
+    /// first may move the rows.
+    fn double_click(cx: &mut VisualTestContext, selector: &'static str) {
+        let position = center(cx, selector);
+        press(cx, position, gpui_kit::MouseButton::Left, 1);
+        press(cx, position, gpui_kit::MouseButton::Left, 2);
+    }
+
+    /// The session the tab being renamed follows.
+    fn renaming(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
+        workspace.read_with(cx, |ws, cx| {
+            let pane = ws.renaming.as_ref()?.pane;
+            let session = ws.panes.get(&pane)?.session.as_ref()?.read(cx);
+            Some(session.remote_session()?.session.clone())
+        })
+    }
+
+    /// The remote sessions the workspace's tabs follow.
+    fn followed(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        workspace.read_with(cx, |ws, cx| {
+            ws.spaces[0]
+                .tabs
+                .iter()
+                .flat_map(|tab| tab.leaves())
+                .filter_map(|pane| ws.panes.get(&pane)?.session.as_ref())
+                .filter_map(|view| Some(view.read(cx).remote_session()?.session.clone()))
+                .collect()
+        })
+    }
+
+    fn type_name(cx: &mut VisualTestContext, name: &str) {
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_input(name);
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+    }
+
+    fn session_at(saved: &SavedMachine, id: &str) -> remote::SessionRef {
+        remote::SessionRef {
+            machine: saved.fingerprint.clone(),
+            machine_name: saved.name.clone(),
+            session: id.into(),
+            title: id.into(),
+        }
+    }
+
+    /// Open `id` of `box` as a tab, its agent's connection played by the
+    /// test: what the tab sends arrives on the receiver.
+    fn open_played(
+        workspace: &Entity<Workspace>,
+        saved: &SavedMachine,
+        id: &str,
+        cx: &mut VisualTestContext,
+    ) -> (
+        std::sync::mpsc::Receiver<serde_json::Value>,
+        std::sync::Arc<pi_rpc::remote::RemoteSession>,
+    ) {
+        use std::io::BufRead as _;
+
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection =
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Unix(ours), "box".into())
+                .unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(message) = serde_json::from_str(&line) {
+                    let _ = sent.send(message);
+                }
+            }
+        });
+        let (session, _items) = pi_rpc::remote::RemoteSession::new(id);
+        session.attach(std::sync::Arc::new(connection));
+        let at = session_at(saved, id);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                let pane = ws.focused_pane().unwrap();
+                let view = ws.panes[&pane].session.clone().unwrap();
+                view.update(cx, |view, _| view.attach_played(session.clone()));
+            })
+        });
+        draw(cx);
+        (received, session)
+    }
+
+    #[gpui_kit::test]
+    fn double_click_renames_an_open_remote_session(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, "rename-open", two_sessions());
+        let (agent, _session) = open_played(&workspace, &saved, "second", &mut cx);
+        double_click(&mut cx, SECOND);
+        assert_eq!(renaming(&workspace, &mut cx).as_deref(), Some("second"));
+        type_name(&mut cx, "Plan del sprint");
+
+        let (request, _) = loop {
+            let (request, before) = sent(&agent, "request");
+            if request["command"]["type"] == "set_session_name" {
+                break (request, before);
+            }
+        };
+        assert_eq!(request["command"]["name"], "Plan del sprint");
+        assert!(renaming(&workspace, &mut cx).is_none(), "Enter closes it");
+        workspace.read_with(&cx, |ws, cx| {
+            let tab = ws.spaces[0].tabs.len() - 1;
+            assert_eq!(
+                ws.all_tab_entries(0, cx)[tab].title,
+                "Plan del sprint · box"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn double_click_on_a_listed_session_opens_it_and_renames_it(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _box) =
+            served(cx, "rename-listed", two_sessions());
+        draw(&mut cx);
+        double_click(&mut cx, SECOND);
+        assert_eq!(followed(&workspace, &mut cx), ["second"]);
+        assert_eq!(renaming(&workspace, &mut cx).as_deref(), Some("second"));
+    }
+
+    #[gpui_kit::test]
+    fn a_single_click_on_a_session_only_opens_it(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _box) =
+            served(cx, "single-click", two_sessions());
+        draw(&mut cx);
+        let position = center(&mut cx, SECOND);
+        press(&mut cx, position, gpui_kit::MouseButton::Left, 1);
+        assert_eq!(followed(&workspace, &mut cx), ["second"]);
+        assert!(renaming(&workspace, &mut cx).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn right_click_on_a_listed_session_offers_rename(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _box) = served(cx, "menu-listed", two_sessions());
+        draw(&mut cx);
+        let position = center(&mut cx, SECOND);
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        // Pin, then Rename.
+        cx.simulate_keystrokes("down down enter");
+        draw(&mut cx);
+        assert_eq!(followed(&workspace, &mut cx), ["second"]);
+        assert_eq!(renaming(&workspace, &mut cx).as_deref(), Some("second"));
+    }
+
+    #[gpui_kit::test]
+    fn right_click_on_an_open_session_opens_its_tabs_menu(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, "menu-open", two_sessions());
+        let _agent = open_played(&workspace, &saved, "second", &mut cx);
+        let position = center(&mut cx, SECOND);
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        cx.simulate_keystrokes("down enter");
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert_eq!(ws.spaces[0].tabs.iter().filter(|tab| tab.pinned).count(), 1);
+        });
+    }
+
+    fn close_row(cx: &mut VisualTestContext, button: &'static str) {
+        let row = center(cx, SECOND);
+        cx.simulate_mouse_move(row, None, gpui_kit::Modifiers::none());
+        draw(cx);
+        let close = center(cx, button);
+        press(cx, close, gpui_kit::MouseButton::Left, 1);
+    }
+
+    fn working_sessions() -> Vec<SessionInfo> {
+        let mut sessions = two_sessions();
+        sessions[1].activity = Some(pi_rpc::remote::relay::Activity::Working);
+        sessions
+    }
+
+    #[gpui_kit::test]
+    fn closing_a_listed_working_session_asks_first(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, saved, _scratch, received) =
+            served(cx, "close-working", working_sessions());
+        draw(&mut cx);
+        close_row(&mut cx, "sidebar-close-remote-session-0-0-1");
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        let before = sent_until_now(&saved.fingerprint, &received, &mut cx);
+        assert!(before.iter().all(|m| m["type"] != "close"), "{before:?}");
+    }
+
+    #[gpui_kit::test]
+    fn closing_a_listed_idle_session_ends_it_at_once(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, saved, _scratch, received) =
+            served(cx, "close-idle", two_sessions());
+        draw(&mut cx);
+        close_row(&mut cx, "sidebar-close-remote-session-0-0-1");
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        let before = sent_until_now(&saved.fingerprint, &received, &mut cx);
+        assert!(
+            before
+                .iter()
+                .any(|m| m["type"] == "close" && m["session"] == "second"),
+            "{before:?}"
+        );
+    }
+
+    /// A server that offers no undo: its tab asks before closing, and so
+    /// does the row's × of a session open as a tab.
+    #[gpui_kit::test]
+    fn closing_an_open_session_from_its_row_closes_it_as_its_tab(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received) =
+            served(cx, "close-open", two_sessions());
+        let _agent = open_played(&workspace, &saved, "second", &mut cx);
+        close_row(&mut cx, "sidebar-close-tab-0-0");
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(followed(&workspace, &mut cx), ["second"]);
+        let before = sent_until_now(&saved.fingerprint, &received, &mut cx);
+        assert!(before.iter().all(|m| m["type"] != "close"), "{before:?}");
+    }
+
+    #[gpui_kit::test]
+    fn an_open_sessions_row_still_drags_onto_a_machine_workspace(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, "drag-open", two_sessions());
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/other", cx)
+            })
+        });
+        let _agent = open_played(&workspace, &saved, "second", &mut cx);
+        drag(&mut cx, SECOND, "machine-workspace-0-0");
+        assert!(cx.debug_bounds("sidebar-remote-session-0-w0-0").is_some());
+        assert!(cx.debug_bounds(SECOND).is_none(), "it left its folder");
+    }
+
+    /// Split with another pane focused, the tab lists under its workspace:
+    /// the session's row has no tab of its own, and its × closes only the
+    /// pane that follows it, as remembered for its tab.
+    #[gpui_kit::test]
+    fn closing_a_session_split_into_another_tab_closes_only_its_pane(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, "split", two_sessions());
+        let _agent = open_played(&workspace, &saved, "second", &mut cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let what = (
+                    crate::shared::pane::PaneKind::Terminal,
+                    std::env::temp_dir(),
+                );
+                ws.split(
+                    crate::shared::pane::SplitAxis::Horizontal,
+                    Some(what),
+                    false,
+                    window,
+                    cx,
+                );
+            })
+        });
+        cx.update(|_, cx| {
+            cx.set_global(super::super::super::remote_close::Choice(
+                gentle_core::remote_tab_close::RemoteTabClose::Leave,
+            ))
+        });
+        draw(&mut cx);
+        // The remembered answer applies, as closing its tab would.
+        close_row(&mut cx, "sidebar-close-remote-session-0-0-1");
+        draw(&mut cx);
+        assert!(followed(&workspace, &mut cx).is_empty());
+        workspace.read_with(&cx, |ws, _| {
+            assert_eq!(ws.spaces[0].tabs.last().unwrap().state.len(), 1);
+        });
+    }
 }

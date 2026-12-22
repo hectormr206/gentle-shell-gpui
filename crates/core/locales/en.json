@@ -2431,6 +2431,7 @@
   "workspace.machines.agent_folder": "Choose a folder for the agent",
   "workspace.machines.new_session_on": "New session on {}…",
   "workspace.machines.not_connected": "{} isn't connected right now.",
+  "workspace.machines.end_session": "End session",
   "workspace.machines.session_shown": "{} · shown in a tab",
   "workspace.machines.session_open": "{}\nOpen it as a tab; its agent keeps running there",
   "workspace.machines.session_end": "End \"{title}\" on {machine}: its agent stops",
