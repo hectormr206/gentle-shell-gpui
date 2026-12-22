@@ -158,6 +158,11 @@ impl RemoteTurnEnd {
         self.aborted = false;
     }
 
+    /// A turn ended on its own, so a stop heard before it was an earlier one.
+    pub fn settled(&mut self) {
+        self.aborted = false;
+    }
+
     /// The tab's conversation was replaced: what waited to be told of the
     /// other one is dropped. What the session was last listed as stays.
     pub fn replaced(&mut self) {
@@ -615,6 +620,30 @@ mod tests {
         hold.started();
         hold.observe(listed(Working, 5), t);
         assert!(hold.observe(listed(Idle, 6), t));
+    }
+
+    #[test]
+    fn a_later_turn_settling_on_its_own_clears_an_earlier_stop() {
+        let t = Instant::now();
+        // Stopped with a background job, then offline: the next turn started
+        // unseen.
+        let stopped = || {
+            let mut hold = RemoteTurnEnd::default();
+            hold.observe(listed(Working, 1), t);
+            hold.started();
+            hold.abort();
+            hold.observe(Listing::Offline, t);
+            hold
+        };
+        let mut hold = stopped();
+        hold.settled();
+        assert!(hold.observe(listed(Idle, 3), t), "the next turn");
+        assert!(hold.release(t + FINISHED_GRACE));
+        assert!(!hold.release(t + FINISHED_GRACE * 2), "once");
+        // No next turn: only the job ended.
+        let mut hold = stopped();
+        assert!(!hold.observe(listed(Idle, 2), t));
+        assert!(!hold.release(t + FINISHED_GRACE));
     }
 
     #[test]

@@ -376,6 +376,7 @@ impl SessionView {
             // A stopped turn needs no alert: the user just stopped it.
             if event["aborted"] != true {
                 cx.emit(SessionEvent::Activity);
+                self.activity.remote_turn.settled();
                 // A wake-up turn may follow within moments: tell it ended only
                 // if the session is still idle after the grace. A server that
                 // lists what its session does is followed there instead.
@@ -2180,5 +2181,50 @@ mod turn_path_tests {
         away(cx);
         list(Some(Activity::Idle), 11, cx);
         assert_eq!(pending(&view, cx), (false, true));
+    }
+
+    /// A turn stopped while a background job runs, then this computer goes
+    /// offline.
+    fn stopped_then_offline(view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+        use crate::features::remote::{MachineState, set_this_machine};
+        list(Some(Activity::Working), 1, cx);
+        record(view, json!({"type": "agent_start"}), cx);
+        record(view, json!({"type": "agent_settled", "aborted": true}), cx);
+        cx.update(|_, cx| set_this_machine(MachineState::Unreachable("gone".into()), cx));
+        cx.run_until_parked();
+    }
+
+    fn reattach(view: &Entity<SessionView>, streaming: bool, cx: &mut VisualTestContext) {
+        let snapshot = json!({"messages": [], "questions": [],
+            "state": {"sessionId": "a", "isStreaming": streaming}});
+        view.update(cx, |view, cx| view.apply_snapshot(&snapshot, cx));
+    }
+
+    #[gpui_kit::test]
+    fn a_turn_streaming_at_the_reconnect_is_told_after_an_earlier_stop(cx: &mut TestAppContext) {
+        let (view, cx) = served_tab(cx);
+        stopped_then_offline(&view, cx);
+        reattach(&view, true, cx);
+        list(Some(Activity::Working), 1, cx);
+        list(Some(Activity::Idle), 3, cx);
+        assert_eq!(pending(&view, cx), (false, true));
+    }
+
+    #[gpui_kit::test]
+    fn a_turn_settling_after_the_reconnect_is_told_after_an_earlier_stop(cx: &mut TestAppContext) {
+        let (view, cx) = served_tab(cx);
+        stopped_then_offline(&view, cx);
+        record(&view, json!({"type": "agent_settled"}), cx);
+        list(Some(Activity::Idle), 3, cx);
+        assert_eq!(pending(&view, cx), (false, true));
+    }
+
+    #[gpui_kit::test]
+    fn a_stopped_turn_stays_silent_when_no_other_ran_while_offline(cx: &mut TestAppContext) {
+        let (view, cx) = served_tab(cx);
+        stopped_then_offline(&view, cx);
+        reattach(&view, false, cx);
+        list(Some(Activity::Idle), 2, cx);
+        assert_eq!(pending(&view, cx), (false, false));
     }
 }
