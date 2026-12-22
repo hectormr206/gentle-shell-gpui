@@ -448,6 +448,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.open_rows_menu(tab.id, position, window, cx) {
+            return;
+        }
         let weak = cx.entity().downgrade();
         let ids = self.selected_tab_ids(tab.space);
         if ids.len() >= 2 && ids.contains(&tab.id) {

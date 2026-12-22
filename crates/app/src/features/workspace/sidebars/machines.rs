@@ -44,7 +44,7 @@ pub(in super::super) enum MachineTarget {
 }
 
 /// A row under a machine, as last drawn.
-pub(super) struct MachineRow {
+pub(in super::super) struct MachineRow {
     /// Its tab's id, else one made from what it shows ([`row_id`]).
     pub id: usize,
     pub target: MachineTarget,
@@ -52,9 +52,21 @@ pub(super) struct MachineRow {
     pub shown: bool,
 }
 
+/// The machine and item `target`'s row shows.
+pub(in super::super) fn row_item(target: &MachineTarget) -> (String, MachineItem) {
+    match target {
+        MachineTarget::Session(at) => {
+            (at.machine.clone(), MachineItem::Session(at.session.clone()))
+        }
+        MachineTarget::Shell { machine, id, .. } => {
+            (machine.clone(), MachineItem::Terminal(id.clone()))
+        }
+    }
+}
+
 /// The id of a row with no tab: stable across frames, and apart from the
 /// tabs', which count up from zero.
-fn row_id(machine: &str, item: &MachineItem) -> usize {
+pub(in super::super) fn row_id(machine: &str, item: &MachineItem) -> usize {
     use std::hash::{DefaultHasher, Hash as _, Hasher as _};
     let mut hasher = DefaultHasher::new();
     machine.hash(&mut hasher);
@@ -111,7 +123,11 @@ type Listed = (
 );
 
 impl Workspace {
-    fn relay_terminal<'a>(&self, pane: PaneId, cx: &'a App) -> Option<(&'a str, &'a TerminalView)> {
+    pub(super) fn relay_terminal<'a>(
+        &self,
+        pane: PaneId,
+        cx: &'a App,
+    ) -> Option<(&'a str, &'a TerminalView)> {
         let terminal = self.panes.get(&pane)?.terminal_view()?.read(cx);
         Some((terminal.relay_machine()?, terminal))
     }
@@ -137,6 +153,7 @@ impl Workspace {
     pub(super) fn machines_section(&self, cx: &mut Context<Self>) -> Option<Div> {
         // Filled again by each row drawn below.
         self.tab_list.machine_rows.borrow_mut().clear();
+        self.tab_list.machine_places.borrow_mut().clear();
         let state = remote::get(cx)?;
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
         let found = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
@@ -352,7 +369,14 @@ impl Workspace {
                     continue;
                 }
                 let mut nested = Self::indent_guide();
-                for (m, session) in group.sessions.into_iter().enumerate() {
+                let container = format!("f:{}", group.folder.key);
+                let sessions = self.ordered_sessions(
+                    &saved.fingerprint,
+                    &container,
+                    group.sessions,
+                    searching,
+                );
+                for (m, session) in sessions.into_iter().enumerate() {
                     let at = session.at(&saved);
                     nested = nested.child(self.remote_session_row(
                         format!("{ix}-{n}-{m}"),
@@ -453,6 +477,7 @@ impl Workspace {
                 let selector = SharedString::from(format!("split-relay-terminal-{owner}-{pane:?}"));
                 let row = self
                     .tabless_shell_row(selector, title.clone(), target, cx)
+                    .map(|d| Self::machine_row_drop(d, &owner, item.clone(), cx))
                     .map(|d| Self::drag_machine_item(d, owner, item, title));
                 div().flex_none().w_full().child(row.test_support())
             }
@@ -1034,6 +1059,7 @@ impl Workspace {
         let dragged = (machine.to_owned(), MachineItem::Terminal(info.terminal));
         self.tabless_shell_row(id, label.clone(), target, cx)
             .debug_selector(|| "detached-relay-terminal".into())
+            .map(|d| Self::machine_row_drop(d, &dragged.0, dragged.1.clone(), cx))
             .map(|d| Self::drag_machine_item(d, dragged.0, dragged.1, label))
             .test_support()
     }
@@ -1087,8 +1113,10 @@ impl Workspace {
             .aria_label(label)
             .aria_toggled(shown.into())
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.open_machine_row(&click_target, window, cx)
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if !this.select_machine_row(row_id, event, cx) {
+                    this.open_machine_row(&click_target, window, cx)
+                }
             }))
             .on_mouse_down(
                 MouseButton::Right,
@@ -1369,13 +1397,18 @@ impl Workspace {
             .is_none()
             .then(|| (at.machine.clone(), MachineItem::Session(at.session.clone())));
         let menu_at = at.clone();
+        let detached = folder.is_some();
         self.row_chrome(&entry, MACHINE_ROW_INDENT, chrome, cx)
             .debug_selector(move || selector.clone())
             .role(Role::Button)
             .aria_label(title.clone())
             .aria_toggled(false.into())
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                // This machine's detached ones are the workspaces' rows.
+                if !detached && this.select_machine_row(id, event, cx) {
+                    return;
+                }
                 this.on_open_remote_session(&remote::OpenSession(at.clone()), window, cx)
             }))
             .on_mouse_down(
@@ -1392,7 +1425,10 @@ impl Workspace {
                 }),
             )
             .map(|d| match dragged {
-                Some((machine, item)) => Self::drag_machine_item(d, machine, item, title),
+                Some((machine, item)) => {
+                    let d = Self::machine_row_drop(d, &machine, item.clone(), cx);
+                    Self::drag_machine_item(d, machine, item, title)
+                }
                 None => d,
             })
             .test_support()

@@ -26,7 +26,7 @@ use crate::features::remote::{
 };
 use crate::features::terminal::INITIAL_GRID;
 use crate::features::workspaces::{
-    Badge, MachineItem, SavedMachinePin, SavedMachineWorkspace, unique_name,
+    Badge, MachineItem, SavedMachineOrder, SavedMachinePin, SavedMachineWorkspace, unique_name,
 };
 use gentle_core::paths;
 use gentle_core::remote_machines::{self as machines, Pin, Placement};
@@ -59,6 +59,7 @@ pub(in super::super) struct MachineSpaces {
     pub list: Vec<SavedMachineWorkspace>,
     /// Where the machines' sessions and shells were dragged.
     pub pins: Vec<SavedMachinePin>,
+    pub orders: Vec<SavedMachineOrder>,
     rename: Option<Rename>,
     /// Where each shell open here was last known to run, by its machine
     /// and id: the folder it was opened in until its machine lists it, then
@@ -114,10 +115,15 @@ struct MachineItemDrag {
 }
 
 impl MachineSpaces {
-    pub fn restored(list: Vec<SavedMachineWorkspace>, pins: Vec<SavedMachinePin>) -> Self {
+    pub fn restored(
+        list: Vec<SavedMachineWorkspace>,
+        pins: Vec<SavedMachinePin>,
+        orders: Vec<SavedMachineOrder>,
+    ) -> Self {
         Self {
             list,
             pins,
+            orders,
             ..Self::default()
         }
     }
@@ -183,10 +189,39 @@ impl MachineSpaces {
     /// Forget the workspaces and pins of every machine `gone` says was
     /// forgotten.
     pub fn forget_machines(&mut self, gone: impl Fn(&str) -> bool) -> bool {
-        let before = (self.list.len(), self.pins.len());
+        let before = (self.list.len(), self.pins.len(), self.orders.len());
         self.list.retain(|space| !gone(&space.machine));
         self.pins.retain(|pin| !gone(&pin.machine));
-        (self.list.len(), self.pins.len()) != before
+        self.orders.retain(|order| !gone(&order.machine));
+        (self.list.len(), self.pins.len(), self.orders.len()) != before
+    }
+
+    /// The order given by hand to `machine`'s list `container`.
+    pub fn order_of(&self, machine: &str, container: &str) -> &[MachineItem] {
+        self.orders
+            .iter()
+            .find(|order| order.machine == machine && order.container == container)
+            .map_or(&[], |order| order.items.as_slice())
+    }
+
+    /// Keep `items`, rows of `machine`'s list `container`, in this order.
+    /// Rows of that list not among them keep theirs.
+    pub fn set_order(&mut self, machine: &str, container: &str, items: Vec<MachineItem>) {
+        match self
+            .orders
+            .iter_mut()
+            .find(|order| order.machine == machine && order.container == container)
+        {
+            Some(order) => {
+                order.items.retain(|item| !items.contains(item));
+                order.items.extend(items);
+            }
+            None => self.orders.push(SavedMachineOrder {
+                machine: machine.to_owned(),
+                container: container.to_owned(),
+                items,
+            }),
+        }
     }
 
     /// Pin `machine`'s `item` where it was dropped: `onto`, a row's machine
@@ -253,15 +288,24 @@ impl MachineSpaces {
         sessions: Option<&[&str]>,
         terminals: Option<&[&str]>,
     ) -> bool {
-        let before = self.pins.len();
-        self.pins.retain(|pin| {
-            let (listed, id) = match &pin.item {
+        let listed = |item: &MachineItem| {
+            let (listed, id) = match item {
                 MachineItem::Session(id) => (sessions, id),
                 MachineItem::Terminal(id) => (terminals, id),
             };
-            pin.machine != machine || listed.is_none_or(|listed| listed.contains(&id.as_str()))
-        });
-        self.pins.len() != before
+            listed.is_none_or(|listed| listed.contains(&id.as_str()))
+        };
+        let before = self.pins.len();
+        self.pins
+            .retain(|pin| pin.machine != machine || listed(&pin.item));
+        let mut changed = self.pins.len() != before;
+        for order in self.orders.iter_mut().filter(|o| o.machine == machine) {
+            let before = order.items.len();
+            order.items.retain(listed);
+            changed |= order.items.len() != before;
+        }
+        self.orders.retain(|order| !order.items.is_empty());
+        changed
     }
 
     /// One of `machine`'s workspaces is named so that `found` matches it.
@@ -532,7 +576,7 @@ impl Workspace {
                 }
             }
         }
-        if !self.machine_spaces.pins.is_empty() {
+        if !self.machine_spaces.pins.is_empty() || !self.machine_spaces.orders.is_empty() {
             for machine in state.machines() {
                 let fingerprint = machine.saved.fingerprint.as_str();
                 // A session closed with undo is hidden, not gone: it may
@@ -618,6 +662,81 @@ impl Workspace {
             self.schedule_save(cx);
             cx.notify();
         }
+    }
+
+    /// `row`, `machine`'s row of `item`, taking another row of its list
+    /// dropped on it: that one takes its place.
+    pub(super) fn machine_row_drop(
+        row: Stateful<Div>,
+        machine: &str,
+        item: MachineItem,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let over = machine.to_owned();
+        let machine = over.clone();
+        row.drag_over::<MachineItemDrag>(move |style, drag, _, _| {
+            if drag.machine == over {
+                style.bg(ui::petal().opacity(0.18))
+            } else {
+                style
+            }
+        })
+        .on_drop(cx.listener(move |this, drag: &MachineItemDrag, _, cx| {
+            if drag.machine == machine {
+                this.drop_on_row(&machine, &drag.item, &item, cx);
+            }
+        }))
+    }
+
+    /// `sessions` of `machine`'s list `container` in the order given by
+    /// hand; unless searching, which shows only some, each can be moved.
+    pub(super) fn ordered_sessions(
+        &self,
+        machine: &str,
+        container: &str,
+        sessions: Vec<ListedSession>,
+        searching: bool,
+    ) -> Vec<ListedSession> {
+        let item = |session: &ListedSession| MachineItem::Session(session.id.clone());
+        let order = self.machine_spaces.order_of(machine, container);
+        let sessions = machines::manual_order(sessions, item, order);
+        if !searching {
+            self.place_rows(machine, container, sessions.iter().map(item).collect());
+        }
+        sessions
+    }
+
+    /// The shells of `machine`'s list `container`, those open here and those
+    /// open nowhere, each in the order given by hand.
+    fn ordered_shells(
+        &self,
+        machine: &str,
+        container: &str,
+        open: Vec<(PaneId, SharedString)>,
+        detached: Vec<TerminalInfo>,
+        searching: bool,
+        cx: &App,
+    ) -> (Vec<(PaneId, SharedString)>, Vec<TerminalInfo>) {
+        let order = self.machine_spaces.order_of(machine, container);
+        let open_item = |(pane, _): &(PaneId, SharedString)| {
+            MachineItem::Terminal(
+                self.relay_terminal(*pane, cx)
+                    .and_then(|(_, terminal)| Some(terminal.relay_terminal()?.1.to_owned()))
+                    .unwrap_or_default(),
+            )
+        };
+        let detached_item = |info: &TerminalInfo| MachineItem::Terminal(info.terminal.clone());
+        let open = machines::manual_order(open, open_item, order);
+        let detached = machines::manual_order(detached, detached_item, order);
+        if !searching {
+            self.place_rows(machine, container, open.iter().map(open_item).collect());
+            self.place_rows(
+                machine,
+                container,
+                detached.iter().map(detached_item).collect(),
+            );
+        }
+        (open, detached)
     }
 
     /// `row`, `machine`'s session or shell `item` titled `label`, dragged
@@ -898,6 +1017,7 @@ impl Workspace {
         let fold_label =
             language::text(cx, "workspace.machines.toggle_sessions").replace("{}", &space.name);
         let (machine, root) = (space.machine.clone(), space.root.clone());
+        let container = format!("w:{root}");
         // What a local workspace's header dot says, of the rows under it.
         let dot = {
             let tones = || inside.sessions.iter().filter_map(|s| s.status.as_ref());
@@ -1061,6 +1181,17 @@ impl Workspace {
                 open: open_shells,
                 detached,
             } = inside;
+            let searching = self.searching(cx);
+            let sessions =
+                self.ordered_sessions(&saved.fingerprint, &container, sessions, searching);
+            let (open_shells, detached) = self.ordered_shells(
+                &saved.fingerprint,
+                &container,
+                open_shells,
+                detached,
+                searching,
+                cx,
+            );
             for (n, session) in sessions.into_iter().enumerate() {
                 let at = session.at(saved);
                 guide = guide.child(self.remote_session_row(
@@ -1669,6 +1800,21 @@ mod list_tests {
     /// Dropped on one of its machine's workspaces, a row is pinned there;
     /// dropped on its machine, pinned to its own list; dropped again, the
     /// pin moves. A workspace pin wins over the row's folder.
+    #[test]
+    fn a_saved_order_drops_ended_rows_and_a_forgotten_machines() {
+        let mut spaces = MachineSpaces::default();
+        spaces.set_order("box", "f:/a", vec![session("b"), session("gone")]);
+        spaces.set_order("box", "w:/a", vec![terminal("t")]);
+        spaces.set_order("other", "f:/a", vec![session("b")]);
+        // Unknown lists forget nothing.
+        assert!(!spaces.prune("box", None, None));
+        assert!(spaces.prune("box", Some(&["b"]), Some(&[])));
+        assert_eq!(spaces.order_of("box", "f:/a"), [session("b")]);
+        assert!(spaces.order_of("box", "w:/a").is_empty());
+        assert!(spaces.forget_machines(|machine| machine == "other"));
+        assert!(spaces.order_of("other", "f:/a").is_empty());
+    }
+
     #[test]
     fn dropping_a_row_pins_it_where_it_was_dropped() {
         let mut spaces = MachineSpaces::default();
@@ -3147,8 +3293,11 @@ mod tests {
         cx.update(|_, cx| {
             workspace.update(cx, |ws, cx| {
                 let state = ws.snapshot(cx);
-                ws.machine_spaces =
-                    super::MachineSpaces::restored(state.machine_workspaces, state.machine_pins);
+                ws.machine_spaces = super::MachineSpaces::restored(
+                    state.machine_workspaces,
+                    state.machine_pins,
+                    state.machine_orders,
+                );
             })
         });
         draw(&mut cx);
@@ -4014,5 +4163,210 @@ mod tests {
         draw(&mut cx);
         assert!(cx.debug_bounds("machine-workspace-dot-0-0").is_some());
         assert!(cx.debug_bounds("machine-workspace-dot-0-1").is_none());
+    }
+
+    // ── Selection and order, as local tab rows ───────────────────────────
+
+    fn modified(cx: &mut VisualTestContext, at: &'static str, modifiers: gpui_kit::Modifiers) {
+        let position = center(cx, at);
+        cx.simulate_event(gpui_kit::MouseDownEvent {
+            button: gpui_kit::MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui_kit::MouseUpEvent {
+            button: gpui_kit::MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+        });
+        draw(cx);
+    }
+
+    /// ⌘ or Ctrl click.
+    fn toggle(cx: &mut VisualTestContext, at: &'static str) {
+        let secondary = cx.update(|_, cx| gpui_kit::Modifiers::secondary_key(cx));
+        modified(cx, at, secondary);
+    }
+
+    const FIRST: &str = "sidebar-remote-session-0-0-0";
+
+    fn selected(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> usize {
+        workspace.read_with(cx, |ws, _| {
+            ws.tab_selection.as_ref().map_or(0, |s| s.selected.len())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn modified_clicks_select_machine_rows_without_opening_them(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _box) = served(cx, "select", two_sessions());
+        draw(&mut cx);
+        toggle(&mut cx, FIRST);
+        toggle(&mut cx, SECOND);
+        assert_eq!(selected(&workspace, &mut cx), 2);
+        toggle(&mut cx, SECOND);
+        assert_eq!(selected(&workspace, &mut cx), 1);
+        modified(&mut cx, FIRST, gpui_kit::Modifiers::shift());
+        assert!(followed(&workspace, &mut cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn closing_several_asks_while_one_is_working(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received) =
+            served(cx, "close-many", working_sessions());
+        draw(&mut cx);
+        toggle(&mut cx, FIRST);
+        modified(&mut cx, SECOND, gpui_kit::Modifiers::shift());
+        assert_eq!(selected(&workspace, &mut cx), 2);
+        let position = center(&mut cx, SECOND);
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        // Pin both, then Close both.
+        cx.simulate_keystrokes("down down enter");
+        draw(&mut cx);
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        let before = sent_until_now(&saved.fingerprint, &received, &mut cx);
+        assert!(before.iter().all(|m| m["type"] != "close"), "{before:?}");
+    }
+
+    #[gpui_kit::test]
+    fn closing_several_idle_sessions_ends_each(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, saved, _scratch, received) =
+            served(cx, "close-idle-many", two_sessions());
+        draw(&mut cx);
+        toggle(&mut cx, FIRST);
+        toggle(&mut cx, SECOND);
+        let position = center(&mut cx, SECOND);
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        cx.simulate_keystrokes("down down enter");
+        draw(&mut cx);
+        let before = sent_until_now(&saved.fingerprint, &received, &mut cx);
+        let closed = before.iter().filter(|m| m["type"] == "close").count();
+        assert_eq!(closed, 2, "{before:?}");
+    }
+
+    #[gpui_kit::test]
+    fn a_range_mixes_local_tabs_and_machine_rows_and_pins_them(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _box) = served(cx, "mixed", two_sessions());
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.spaces[0].sidebar_expanded = true;
+                let root = ws.spaces[0].root.clone();
+                ws.open_tab(
+                    crate::shared::pane::PaneKind::Terminal,
+                    root,
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+            })
+        });
+        draw(&mut cx);
+        let local = center(&mut cx, "sidebar-tab-0-0");
+        press(&mut cx, local, gpui_kit::MouseButton::Left, 1);
+        modified(&mut cx, SECOND, gpui_kit::Modifiers::shift());
+        assert_eq!(selected(&workspace, &mut cx), 3);
+        let position = center(&mut cx, SECOND);
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        cx.simulate_keystrokes("down enter");
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert_eq!(ws.spaces[0].tabs.len(), 3);
+            assert!(ws.spaces[0].tabs.iter().all(|tab| tab.pinned));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_selection_with_a_listed_shell_cannot_pin(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _box) =
+            served_with(cx, "cant-pin", working_sessions(), true);
+        cx.update(|_, cx| {
+            remote::set_terminal_list(
+                &saved.fingerprint,
+                vec![remote::TerminalInfo {
+                    terminal: "shell".into(),
+                    cwd: "/srv/x".into(),
+                }],
+                cx,
+            )
+        });
+        draw(&mut cx);
+        toggle(&mut cx, SECOND);
+        toggle(&mut cx, "detached-relay-terminal");
+        let position = center(&mut cx, SECOND);
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        // Pin is disabled, so the first item that can be picked is Close,
+        // which asks first: a session is working.
+        cx.simulate_keystrokes("down enter");
+        draw(&mut cx);
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(
+            followed(&workspace, &mut cx).is_empty(),
+            "nothing was pinned"
+        );
+    }
+
+    fn above(cx: &mut VisualTestContext, a: &'static str, b: &'static str) -> bool {
+        center(cx, a).y < center(cx, b).y
+    }
+
+    /// The order saved for `box`, as session ids.
+    fn saved_order(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        workspace.read_with(cx, |ws, cx| {
+            ws.snapshot(cx)
+                .machine_orders
+                .iter()
+                .flat_map(|order| order.items.iter())
+                .map(|item| match item {
+                    super::MachineItem::Session(id) | super::MachineItem::Terminal(id) => {
+                        id.clone()
+                    }
+                })
+                .collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn move_down_reorders_a_folder_groups_rows(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _box) = served(cx, "move", two_sessions());
+        draw(&mut cx);
+        let position = center(&mut cx, FIRST);
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        // Pin, Rename, Move down (Move up is disabled on the first).
+        cx.simulate_keystrokes("down down down enter");
+        draw(&mut cx);
+        assert_eq!(saved_order(&workspace, &mut cx), ["second", "first"]);
+        // The rows keep their keys by position: the first is now "second".
+        browse(&workspace, &mut cx);
+        cx.simulate_keystrokes("enter");
+        draw(&mut cx);
+        assert_eq!(followed(&workspace, &mut cx), ["second"]);
+    }
+
+    #[gpui_kit::test]
+    fn dragging_a_row_onto_another_reorders_a_machine_workspaces_rows(cx: &mut TestAppContext) {
+        let sessions = vec![
+            listed("first", Some("/srv/app")),
+            listed("second", Some("/srv/app")),
+        ];
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, "drag-order", sessions);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+            })
+        });
+        drag(
+            &mut cx,
+            "sidebar-remote-session-0-w0-1",
+            "sidebar-remote-session-0-w0-0",
+        );
+        assert_eq!(saved_order(&workspace, &mut cx), ["second", "first"]);
+        assert!(above(
+            &mut cx,
+            "sidebar-remote-session-0-w0-0",
+            "sidebar-remote-session-0-w0-1"
+        ));
     }
 }

@@ -7,7 +7,7 @@ use super::session_menu::{Entry, SessionRow, SessionRowAction};
 use super::*;
 use crate::shared::language;
 
-fn platform_select_modifier(event: &ClickEvent, cx: &App) -> bool {
+pub(super) fn platform_select_modifier(event: &ClickEvent, cx: &App) -> bool {
     event.modifiers().secondary(cx)
 }
 
@@ -355,10 +355,39 @@ impl Workspace {
     // ── Tab multi-selection ───────────────────────────────────────────────
 
     pub(super) fn is_tab_selected(&self, space: usize, id: usize) -> bool {
+        self.tab_selection.as_ref().is_some_and(|s| {
+            s.selected.contains(&id) && (s.space == space || self.is_machine_row(id))
+        })
+    }
+
+    /// Every selected row's id.
+    pub(super) fn selected_ids(&self) -> Vec<usize> {
+        self.tab_selection
+            .as_ref()
+            .map(|s| s.selected.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// The selection of `space` and where a range starts.
+    pub(super) fn selection_in(&self, space: usize) -> (Vec<usize>, Option<usize>) {
         self.tab_selection
             .as_ref()
             .filter(|s| s.space == space)
-            .is_some_and(|s| s.selected.contains(&id))
+            .map(|s| {
+                (
+                    s.selected.iter().copied().collect::<Vec<_>>(),
+                    Some(s.anchor),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn set_selection(&mut self, space: usize, anchor: usize, selected: Vec<usize>) {
+        self.tab_selection = Some(TabSelection {
+            space,
+            anchor,
+            selected: selected.into_iter().collect(),
+        });
     }
 
     pub(super) fn selected_tab_ids(&self, space: usize) -> Vec<usize> {
@@ -383,7 +412,8 @@ impl Workspace {
             return;
         };
         let pruned = self.spaces.get(sel.space).and_then(|space| {
-            let existing: Vec<usize> = space.tabs.iter().map(|t| t.id).collect();
+            let mut existing: Vec<usize> = space.tabs.iter().map(|t| t.id).collect();
+            existing.extend(self.machine_row_ids());
             let active = space.tabs.get(space.active).map(|t| t.id);
             pruned_selection(sel, &existing, active)
         });
@@ -430,21 +460,13 @@ impl Workspace {
         let Some(tab_id) = self.space().and_then(|s| s.tabs.get(index)).map(|t| t.id) else {
             return;
         };
-        let tabs: Vec<usize> = match visible {
+        let mut tabs: Vec<usize> = match visible {
             Some(visible) => visible.to_vec(),
             None => self.spaces[space].tabs.iter().map(|t| t.id).collect(),
         };
-        let (selected, anchor) = self
-            .tab_selection
-            .as_ref()
-            .filter(|s| s.space == space)
-            .map(|s| {
-                (
-                    s.selected.iter().copied().collect::<Vec<_>>(),
-                    Some(s.anchor),
-                )
-            })
-            .unwrap_or_default();
+        // A range runs on into the rows under the machines.
+        tabs.extend(self.machine_row_ids());
+        let (selected, anchor) = self.selection_in(space);
         let update =
             gentle_core::workspaces::select_tab(&tabs, &selected, anchor, tab_id, platform, shift);
         // An ordinary click empties the selection but keeps the clicked tab as
@@ -561,7 +583,7 @@ impl Workspace {
     }
 
     /// Close a set of tabs by id, built or unbuilt, in one batch.
-    fn close_tab_ids_now(
+    pub(super) fn close_tab_ids_now(
         &mut self,
         space: usize,
         ids: &[usize],

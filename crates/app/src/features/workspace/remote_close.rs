@@ -61,7 +61,7 @@ fn remember_choice(answer: RemoteTabClose, cx: &mut App) {
 }
 
 /// End listed session `at` on its machine.
-fn end_listed(at: &SessionRef, window: &mut Window, cx: &mut App) {
+pub(super) fn end_listed(at: &SessionRef, window: &mut Window, cx: &mut App) {
     if let Err(why) = crate::features::remote::close_session(&at.machine, &at.session, None, cx) {
         window.push_notification(Notification::error(why), cx);
     }
@@ -118,7 +118,7 @@ impl Workspace {
 
     /// Apply `answer` to every agent of the tab that needs one: leave it
     /// running there, or end it there.
-    fn settle_remote_close(
+    pub(super) fn settle_remote_close(
         &mut self,
         space: usize,
         index: usize,

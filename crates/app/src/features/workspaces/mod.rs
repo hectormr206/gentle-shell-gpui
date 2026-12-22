@@ -121,6 +121,19 @@ pub enum MachineItem {
     Terminal(String),
 }
 
+/// The order the person gave the rows of one of another machine's lists, on
+/// this computer only, applied over the machine's own
+/// (`gentle_core::remote_machines::manual_order`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedMachineOrder {
+    /// The machine's key (its fingerprint) in the machine list.
+    pub machine: String,
+    /// The list: a machine workspace (`w:<root>`) or a folder group
+    /// (`f:<folder>`).
+    pub container: String,
+    pub items: Vec<MachineItem>,
+}
+
 /// How a workspace's badge looks: an icon in place of its initials, and a
 /// theme color in place of the one its name picks. Either can be left unset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -425,6 +438,9 @@ pub struct SavedState {
     /// The folder groups folded under other machines, by machine and folder.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closed_machine_folders: Vec<String>,
+    /// Rows of other machines' lists put in an order by hand.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machine_orders: Vec<SavedMachineOrder>,
 }
 
 // Read both spellings independently so a mixed-version file is not rejected
@@ -463,6 +479,8 @@ struct SavedStateOnDisk {
     machine_pins: Vec<SavedMachinePin>,
     #[serde(default)]
     closed_machine_folders: Vec<String>,
+    #[serde(default, deserialize_with = "known_entries")]
+    machine_orders: Vec<SavedMachineOrder>,
 }
 
 impl From<SavedStateOnDisk> for SavedState {
@@ -487,6 +505,7 @@ impl From<SavedStateOnDisk> for SavedState {
             machine_workspaces: state.machine_workspaces,
             machine_pins: state.machine_pins,
             closed_machine_folders: state.closed_machine_folders,
+            machine_orders: state.machine_orders,
         }
     }
 }
@@ -519,6 +538,7 @@ impl Default for SavedState {
             machine_workspaces: Vec::new(),
             machine_pins: Vec::new(),
             closed_machine_folders: Vec::new(),
+            machine_orders: Vec::new(),
         }
     }
 }

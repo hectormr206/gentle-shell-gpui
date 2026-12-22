@@ -250,6 +250,29 @@ pub fn group_by_folder<T>(
     (groups, loose)
 }
 
+/// `listed` with the rows named in `saved` in that order, in the places
+/// they hold in `listed`: a row `saved` doesn't name keeps the server's
+/// position, and one no longer listed leaves no gap.
+pub fn manual_order<T, K: PartialEq>(listed: Vec<T>, key: impl Fn(&T) -> K, saved: &[K]) -> Vec<T> {
+    let mut slots: Vec<Option<T>> = listed.into_iter().map(Some).collect();
+    let mut places = Vec::new();
+    let mut moved: Vec<(usize, T)> = Vec::new();
+    for (place, slot) in slots.iter_mut().enumerate() {
+        let Some(item) = slot else { continue };
+        if let Some(rank) = saved.iter().position(|name| *name == key(item)) {
+            places.push(place);
+            if let Some(item) = slot.take() {
+                moved.push((rank, item));
+            }
+        }
+    }
+    moved.sort_by_key(|(rank, _)| *rank);
+    for (place, (_, item)) in places.into_iter().zip(moved) {
+        slots[place] = Some(item);
+    }
+    slots.into_iter().flatten().collect()
+}
+
 /// Where the person put one of another machine's rows (a session or a
 /// shell) by dragging it, whatever folder it runs in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1563,5 +1586,30 @@ mod tests {
         assert_eq!(loose, ["unknown", "root"]);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].sessions, ["grouped"]);
+    }
+}
+
+#[cfg(test)]
+mod manual_order_tests {
+    use super::manual_order;
+
+    fn ordered(listed: &[&'static str], saved: &[&'static str]) -> Vec<&'static str> {
+        manual_order(listed.to_vec(), |item| *item, saved)
+    }
+
+    #[test]
+    fn saved_places_apply_over_the_servers_list() {
+        assert_eq!(ordered(&["a", "b", "c"], &["c", "a", "b"]), ["c", "a", "b"]);
+        assert_eq!(ordered(&["a", "b"], &[]), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_new_row_keeps_the_servers_position_and_an_ended_one_is_skipped() {
+        // `new` stays where the server lists it; `gone` leaves no hole.
+        assert_eq!(
+            ordered(&["a", "new", "b"], &["b", "gone", "a"]),
+            ["b", "new", "a"]
+        );
+        assert_eq!(ordered(&["new", "a", "b"], &["b", "a"]), ["new", "b", "a"]);
     }
 }

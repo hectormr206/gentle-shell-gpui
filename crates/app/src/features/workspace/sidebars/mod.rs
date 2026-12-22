@@ -20,7 +20,7 @@ mod parts;
 pub use keys::bind_keys;
 pub(super) use keys::{TabList, TabListKind};
 pub(super) use machine_spaces::MachineSpaces;
-pub(super) use machines::MachineTarget;
+pub(super) use machines::{MachineTarget, row_id, row_item};
 
 /// How far right of a rail tile's left edge its floating rename field
 /// starts, so it begins in the middle of the gap between the rail and the
@@ -580,6 +580,17 @@ impl Workspace {
 
     /// The expanded Workspaces rows. Palette and rail navigation keep every
     /// terminal tab because neither lists the open terminals under Machines.
+    /// The ids of workspace `index`'s drawn tab rows.
+    pub(in super::super) fn accordion_ids(&self, index: usize, cx: &App) -> Vec<usize> {
+        if !self.sidebar_space_listed(index) {
+            return Vec::new();
+        }
+        self.accordion_tabs(index, cx)
+            .into_iter()
+            .map(|tab| tab.id)
+            .collect()
+    }
+
     fn accordion_tabs(&self, index: usize, cx: &App) -> Vec<TabEntry> {
         let mut tabs = self.visible_tabs(index, cx);
         tabs.retain(|tab| {
@@ -671,7 +682,10 @@ impl Workspace {
                         })
                     )
                 });
+                // ⌘/Ctrl and Shift select a row under a machine too.
+                let under_machine = tab.under_machine.is_some();
                 move |this, event: &ClickEvent, window, cx| match shell {
+                    _ if under_machine && this.select_machine_row(id, event, cx) => {}
                     Some(pane) if !event.modifiers().modified() => {
                         this.click_open_shell(pane, window, cx)
                     }
@@ -679,15 +693,26 @@ impl Workspace {
                 }
             }));
         let tabs = &self.spaces[space].tabs;
+        let place = tab
+            .under_machine
+            .as_ref()
+            .and_then(|under| self.place_of(&under.machine, &under.item));
         let actions = TabMenu {
             space,
             id,
             can_rename: tab.kind == PaneKind::Agent,
             pinned: tab.pinned,
-            can_up: index > 0 && tabs[index - 1].pinned == tab.pinned,
-            can_down: index + 1 < tabs.len() && tabs[index + 1].pinned == tab.pinned,
-            // No Move up / Move down under a machine: its list's order rules.
-            compact: tab.under_machine.is_some(),
+            // Under a machine its list's order rules, not the tabs'.
+            can_up: place.as_ref().map_or_else(
+                || index > 0 && tabs[index - 1].pinned == tab.pinned,
+                |place| place.moves().0,
+            ),
+            can_down: place.as_ref().map_or_else(
+                || index + 1 < tabs.len() && tabs[index + 1].pinned == tab.pinned,
+                |place| place.moves().1,
+            ),
+            // No Move up / Move down in a list with no order of its own.
+            compact: tab.under_machine.is_some() && place.is_none(),
             on_server: self.tab_runs_on_server(&tabs[index], cx),
         };
         // The menu works on any tab, built or not, in any workspace; Rename
@@ -701,7 +726,7 @@ impl Workspace {
         );
         let row = match &tab.under_machine {
             Some(under) => Self::drag_machine_item(
-                row,
+                Self::machine_row_drop(row, &under.machine, under.item.clone(), cx),
                 under.machine.clone(),
                 under.item.clone(),
                 tab.title.clone(),

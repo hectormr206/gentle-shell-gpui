@@ -61,7 +61,10 @@ pub(in super::super) struct TabList {
     /// A tab was opened from the keyboard: scroll the horizontal strip to it.
     reveal_strip: Rc<Cell<bool>>,
     /// The rows under the machines, as last drawn: browsed after the tabs.
-    pub(super) machine_rows: RefCell<Vec<super::machines::MachineRow>>,
+    pub(in super::super) machine_rows: RefCell<Vec<super::machines::MachineRow>>,
+    /// The places of the machine rows that can be reordered, by [`super::machines::row_id`].
+    pub(in super::super) machine_places:
+        RefCell<std::collections::HashMap<usize, super::super::machine_rows::Place>>,
 }
 
 /// The lists that draw tab rows and can keep one in place.
@@ -107,6 +110,7 @@ impl TabList {
             anchor: Default::default(),
             reveal_strip: Default::default(),
             machine_rows: Default::default(),
+            machine_places: Default::default(),
         }
     }
 

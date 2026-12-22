@@ -59,6 +59,7 @@ mod floating_terminal;
 pub(crate) mod last_tab;
 mod layout;
 mod leader;
+mod machine_rows;
 mod menu;
 mod overlays;
 mod panes;
@@ -950,6 +951,7 @@ impl Workspace {
             machine_spaces: sidebars::MachineSpaces::restored(
                 saved.machine_workspaces,
                 saved.machine_pins,
+                saved.machine_orders,
             ),
             music,
             devices,

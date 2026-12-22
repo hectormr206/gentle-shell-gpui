@@ -2,7 +2,7 @@
 //! actions, so a row kind can't miss one added to it. The builder is
 //! `Workspace::tab_actions_menu`, in `tab_panel`.
 
-use super::sidebars::MachineTarget;
+use super::sidebars::{MachineTarget, row_id, row_item};
 use super::tab_panel::TabMenu;
 use super::*;
 
@@ -120,6 +120,8 @@ enum OnListed {
     End,
     Disabled,
     Hidden,
+    /// It moves within its list, without opening.
+    Move(isize),
 }
 
 impl OnListed {
@@ -139,8 +141,9 @@ impl OnListed {
             },
             // Nothing to open first: closing it ends it.
             A::Close => Self::End,
-            // The row keeps its machine's order: moving a tab wouldn't move it.
-            A::MoveUp | A::MoveDown => Self::Hidden,
+            // Its list's order, not a tab's.
+            A::MoveUp => Self::Move(-1),
+            A::MoveDown => Self::Move(1),
             // It already runs with no tab.
             A::LeaveRunning => Self::Hidden,
         }
@@ -162,6 +165,9 @@ pub(super) struct RemoteRow {
     pub target: MachineTarget,
     /// Its agent is at work or waiting for an answer.
     pub working: bool,
+    /// Whether it can go up, and down, in its list; none when that list
+    /// can't be reordered.
+    pub moves: Option<(bool, bool)>,
 }
 
 impl SessionRow {
@@ -185,6 +191,10 @@ impl SessionRow {
                 OnListed::OpenFirst | OnListed::End => Enabled,
                 OnListed::Disabled => Disabled,
                 OnListed::Hidden => Hidden,
+                OnListed::Move(to) => match row.moves {
+                    None => Hidden,
+                    Some((up, down)) => Availability::enabled_if(if to < 0 { up } else { down }),
+                },
             },
         }
     }
@@ -236,8 +246,14 @@ impl Workspace {
                 match action {
                     A::Pin => self.toggle_tab_pin(space, id, cx),
                     A::Rename => self.rename_tab_from_menu(space, id, window, cx),
-                    A::MoveUp => self.move_tab_by(space, id, -1, cx),
-                    A::MoveDown => self.move_tab_by(space, id, 1, cx),
+                    A::MoveUp | A::MoveDown => {
+                        let direction = if action == A::MoveUp { -1 } else { 1 };
+                        // A tab listed under a machine moves in that list.
+                        match self.machine_target(id) {
+                            Some(target) => self.move_machine_row(&target, direction, cx),
+                            None => self.move_tab_by(space, id, direction, cx),
+                        }
+                    }
                     A::LeaveRunning => self.leave_tab_running(space, id, window, cx),
                     A::Close => self.close_tab_by_id(id, window, cx),
                 }
@@ -252,13 +268,14 @@ impl Workspace {
                     }
                     shell @ MachineTarget::Shell { .. } => self.end_shell(shell, window, cx),
                 },
+                OnListed::Move(direction) => self.move_machine_row(&remote.target, direction, cx),
                 OnListed::Disabled | OnListed::Hidden => {}
             },
         }
     }
 
     /// Open what `target` shows, then do `action` as its tab's row would.
-    fn open_then(
+    pub(super) fn open_then(
         &mut self,
         target: &MachineTarget,
         action: SessionRowAction,
@@ -299,7 +316,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let row = SessionRow::Listed(RemoteRow { target, working });
+        let (machine, item) = row_item(&target);
+        if self.open_rows_menu(row_id(&machine, &item), position, window, cx) {
+            return;
+        }
+        let row = self.listed_row(target, working);
         let weak = cx.entity().downgrade();
         self.open_owned_menu(
             "tab-menu",
@@ -325,6 +346,7 @@ mod tests {
                 title: "s".into(),
             }),
             working: false,
+            moves: None,
         }
     }
 
@@ -372,6 +394,7 @@ mod tests {
                 pane: None,
             },
             working: false,
+            moves: None,
         });
         assert_eq!(
             row.entries(),

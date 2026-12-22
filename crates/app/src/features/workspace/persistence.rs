@@ -364,6 +364,7 @@ impl Workspace {
                 folded.sort();
                 folded
             },
+            machine_orders: self.machine_spaces.orders.clone(),
         }
     }
 
