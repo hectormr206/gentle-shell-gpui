@@ -1584,7 +1584,24 @@ fn limit_label(window: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{limit_label, parse_rate_limit, tps_label};
+    use super::{limit_label, parse_rate_limit};
+
+    #[test]
+    fn rate_limit_warnings_parse() {
+        assert_eq!(
+            parse_rate_limit("Claude rate limit warning: 51% used (seven_day)"),
+            Some((51, "seven_day".to_string()))
+        );
+        assert_eq!(parse_rate_limit("Everything is fine"), None);
+        assert_eq!(limit_label("seven_day"), "7d");
+        assert_eq!(limit_label("five_hour"), "5h");
+        assert_eq!(limit_label("seven_day_opus"), "7d opus");
+    }
+}
+
+#[cfg(test)]
+mod tps_tests {
+    use super::tps_label;
 
     #[test]
     fn tps_label_keeps_only_the_speed() {
@@ -1599,17 +1616,5 @@ mod tests {
         assert_eq!(tps_label("84.2 t/s"), Some("84.2 t/s".to_string()));
         assert_eq!(tps_label("⚡ "), None);
         assert_eq!(tps_label(""), None);
-    }
-
-    #[test]
-    fn rate_limit_warnings_parse() {
-        assert_eq!(
-            parse_rate_limit("Claude rate limit warning: 51% used (seven_day)"),
-            Some((51, "seven_day".to_string()))
-        );
-        assert_eq!(parse_rate_limit("Everything is fine"), None);
-        assert_eq!(limit_label("seven_day"), "7d");
-        assert_eq!(limit_label("five_hour"), "5h");
-        assert_eq!(limit_label("seven_day_opus"), "7d opus");
     }
 }
