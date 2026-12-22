@@ -177,18 +177,24 @@ impl Workspace {
         cx.notify();
     }
 
-    fn toggle_tab_pin(&mut self, space: usize, id: usize, cx: &mut Context<Self>) {
+    pub(super) fn toggle_tab_pin(&mut self, space: usize, id: usize, cx: &mut Context<Self>) {
         self.with_reordered_tabs(space, |tabs| toggle_pin(tabs, id), cx);
     }
 
-    fn move_tab_by(&mut self, space: usize, id: usize, direction: isize, cx: &mut Context<Self>) {
+    pub(super) fn move_tab_by(
+        &mut self,
+        space: usize,
+        id: usize,
+        direction: isize,
+        cx: &mut Context<Self>,
+    ) {
         self.with_reordered_tabs(space, |tabs| move_by(tabs, id, direction), cx);
     }
 
     /// Rename from the tab menu, on any agent tab: one of another workspace
     /// shows that workspace first, and one not built yet is built, so the
     /// field has a live session to rename.
-    fn rename_tab_from_menu(
+    pub(super) fn rename_tab_from_menu(
         &mut self,
         space: usize,
         id: usize,
@@ -260,105 +266,6 @@ impl Workspace {
             .child(Icon::new(icon).small())
             .child(div().min_w_0().truncate().child(label))
             .test_support()
-    }
-
-    /// Pin, rename, move and close one tab of the shown workspace. Sidebar
-    /// rows keep Move up / Move down; horizontal tabs use `compact` to omit
-    /// them.
-    pub(super) fn tab_actions_menu(
-        menu: PopupMenu,
-        weak: WeakEntity<Self>,
-        tab: TabMenu,
-        cx: &App,
-    ) -> PopupMenu {
-        let TabMenu {
-            space,
-            id,
-            can_rename,
-            pinned,
-            can_up,
-            can_down,
-            compact,
-            on_server,
-        } = tab;
-        let (pin, rename, up, down, leave, close) = (
-            weak.clone(),
-            weak.clone(),
-            weak.clone(),
-            weak.clone(),
-            weak.clone(),
-            weak,
-        );
-        let mut menu = menu
-            .item(
-                PopupMenuItem::new(if pinned {
-                    language::text(cx, "workspace.tabs.unpin")
-                } else {
-                    language::text(cx, "workspace.tabs.pin")
-                })
-                .icon(Icon::new(if pinned {
-                    IconName::PinOff
-                } else {
-                    IconName::Pin
-                }))
-                .on_click(move |_, _, cx| {
-                    let _ = pin.update(cx, |this, cx| this.toggle_tab_pin(space, id, cx));
-                }),
-            )
-            .item(
-                PopupMenuItem::new(language::text(cx, "workspace.menu.rename"))
-                    .icon(Icon::new(IconName::Pencil))
-                    // Only an agent's conversation has a name; a tab not
-                    // built or shown yet is built and shown first, and the
-                    // name waits for its agent.
-                    .disabled(!can_rename)
-                    .on_click(move |_, window, cx| {
-                        let _ = rename.update(cx, |this, cx| {
-                            this.rename_tab_from_menu(space, id, window, cx);
-                        });
-                    }),
-            );
-        if !compact {
-            menu = menu
-                .separator()
-                .item(
-                    PopupMenuItem::new(language::text(cx, "workspace.tabs.move_up"))
-                        .icon(Icon::new(IconName::ArrowUp))
-                        .disabled(!can_up)
-                        .on_click(move |_, _, cx| {
-                            let _ = up.update(cx, |this, cx| this.move_tab_by(space, id, -1, cx));
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new(language::text(cx, "workspace.tabs.move_down"))
-                        .icon(Icon::new(IconName::ArrowDown))
-                        .disabled(!can_down)
-                        .on_click(move |_, _, cx| {
-                            let _ = down.update(cx, |this, cx| this.move_tab_by(space, id, 1, cx));
-                        }),
-                );
-        }
-        menu = menu.separator();
-        if on_server {
-            menu = menu.item(
-                PopupMenuItem::new(language::text(cx, "workspace.tabs.leave_running"))
-                    .icon(Icon::new(IconName::Unlink))
-                    .on_click(move |_, window, cx| {
-                        let _ = leave.update(cx, |this, cx| {
-                            this.leave_tab_running(space, id, window, cx);
-                        });
-                    }),
-            );
-        }
-        menu.item(
-            PopupMenuItem::new(language::text(cx, "workspace.tabs.close"))
-                .icon(Icon::new(IconName::X))
-                .on_click(move |_, window, cx| {
-                    let _ = close.update(cx, |this, cx| {
-                        this.close_tab_by_id(id, window, cx);
-                    });
-                }),
-        )
     }
 
     /// Right-click on empty space of the tab area: create a workspace or
