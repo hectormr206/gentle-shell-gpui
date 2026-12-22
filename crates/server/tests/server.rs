@@ -165,6 +165,9 @@ while IFS= read -r line; do
       printf '{"type":"response","id":"%s","command":"x","success":false,"error":"no"}\n' "$id"; continue ;;
     *'"type":"job"'*) printf '{"type":"tool_execution_end","result":{"details":{"gentleJobs":{"jobId":"j1","status":"running"}}}}\n' ;;
     *'"type":"subagent"'*) printf '{"type":"tool_execution_end","result":{"details":{"gentleAgents":{"taskId":"a1","status":"running"}}}}\n' ;;
+    *'"type":"agentsays"'*) printf '{"type":"message_end","message":{"role":"custom","details":{"gentleAgents":{"taskId":"a1","kind":"query"}}}}\n' ;;
+    *'"type":"agentcancel"'*) printf '{"type":"tool_execution_start","toolName":"subagent_cancel","args":{"task_id":"a1"}}\n' ;;
+    *'"type":"agentstopped"'*) printf '{"type":"extension_ui_request","id":"e","method":"setWidget","widgetKey":"gentle-desktop-rpc","widgetLines":["{\\"kind\\":\\"event\\",\\"event\\":\\"agents_update\\",\\"data\\":{\\"agents\\":[{\\"id\\":\\"a1\\",\\"status\\":\\"cancelled\\"}]}}"]}\n' ;;
     *'"type":"jobend"'*) printf '{"type":"tool_execution_end","result":{"details":{"gentleJobs":{"jobId":"j1","status":"completed"}}}}\n' ;;
     *gentle:desktop*)
       request=$(printf '%s' "$line" | sed -n 's/.*\\"requestId\\":\\"\([^\\]*\)\\".*/\1/p')
@@ -9910,6 +9913,39 @@ fn hibernation_is_refused_with_background_work() {
     sent(&client, &session, "2", json!({"type": "jobend"}), "idle");
     quiet();
     hibernated(&client, &session);
+}
+
+/// A subagent that writes to its session still runs; one that is cancelled, by
+/// the agent's tool or by its owner, ends without a notice.
+#[test]
+fn a_session_works_until_its_subagent_ends_or_is_cancelled() {
+    let scratch = Scratch::new("agc");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+
+    for end in ["agentcancel", "agentstopped"] {
+        sent(
+            &client,
+            &session,
+            "1",
+            json!({"type": "subagent"}),
+            "working",
+        );
+        let says = relay::request(&session, "2", json!({"type": "agentsays"}));
+        assert_eq!(run_request(&client, &says)["record"]["success"], true);
+        let error = refused(&client, &relay::hibernate(&session));
+        assert_eq!(error["message"], "that session has background work running");
+        sent(&client, &session, "3", json!({"type": end}), "idle");
+    }
 }
 
 #[test]

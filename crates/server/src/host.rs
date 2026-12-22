@@ -47,7 +47,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, Launch, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
-use pi_rpc::{Incoming, LaunchSpec, PiProcess, StderrTail, UiAnswer, UiRequest};
+use pi_rpc::{Incoming, LaunchSpec, PiProcess, StderrTail, UiAnswer, UiMethod, UiRequest};
 use serde_json::{Value, json};
 
 use crate::activations;
@@ -940,6 +940,50 @@ fn note_background(background: &mut std::collections::BTreeSet<String>, details:
     } else {
         background.remove(&key)
     }
+}
+
+/// Drop from `background` the subagent a `subagent_cancel` call stops: its
+/// result names none, and a cancelled one sends no notice. Whether it changed.
+fn note_cancel(background: &mut std::collections::BTreeSet<String>, call: &Value) -> bool {
+    call["toolName"] == "subagent_cancel"
+        && call["args"]["task_id"]
+            .as_str()
+            .is_some_and(|id| background.remove(&format!("agent:{id}")))
+}
+
+/// Drop from `background` the subagents a desktop `agents_update` lists as
+/// ended: the only word of one its owner stopped. Whether it changed.
+fn note_agents_ended(
+    background: &mut std::collections::BTreeSet<String>,
+    request: &UiRequest,
+) -> bool {
+    let UiMethod::SetWidget {
+        key,
+        lines: Some(lines),
+        ..
+    } = &request.method
+    else {
+        return false;
+    };
+    if key != pi_rpc::desktop_rpc::WIDGET_KEY || background.is_empty() {
+        return false;
+    }
+    let Some(record) = lines
+        .first()
+        .and_then(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|record| record["event"] == "agents_update")
+    else {
+        return false;
+    };
+    let before = background.len();
+    for agent in record["data"]["agents"].as_array().into_iter().flatten() {
+        if let (Some(id), Some("completed" | "failed" | "cancelled" | "timed_out")) =
+            (agent["id"].as_str(), agent["status"].as_str())
+        {
+            background.remove(&format!("agent:{id}"));
+        }
+    }
+    background.len() != before
 }
 
 /// An assignment's run as its owner sees it: the stored outcome, whether its
@@ -3999,6 +4043,9 @@ impl Server {
                     if let Some(session) = state.live(id, generation) {
                         session.sync_work();
                         if !request.method.is_dialog() {
+                            if note_agents_ended(&mut session.background, &request) {
+                                state.touched(id);
+                            }
                             continue;
                         }
                         if let Some(timeout) = request.timeout {
@@ -4021,6 +4068,8 @@ impl Server {
                                 // working.
                                 session.restored = false;
                             }
+                            Some("tool_execution_start")
+                                if note_cancel(&mut session.background, &event) => {}
                             // A subagent or job it started, or one ending:
                             // its tool's result, then its notice.
                             Some("tool_execution_end")
