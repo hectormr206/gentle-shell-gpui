@@ -5,6 +5,7 @@
 mod conversation_only;
 mod remote_profiles;
 mod remote_resume;
+mod rename;
 mod sleep;
 mod voice;
 

@@ -182,6 +182,8 @@ impl SessionView {
         self.backend.pending_session = None;
         self.backend.launching_session = None;
         self.restored_title = None;
+        // So does a name given here the old folder's agent never took.
+        self.pending_name.forget();
         if self.backend.started {
             self.start(window, cx);
         } else {
@@ -458,6 +460,17 @@ impl SessionView {
         self.backend.launching_session = None;
         self.history.clear();
         self.awaiting_workspace_snapshot = false;
+        // A switch asked of the backend before this one is never answered:
+        // the tab is still on the conversation it was leaving, counted
+        // again as that one. A name given meanwhile is its too when this
+        // start resumes it, as when a switch fails; one that asks for the
+        // switch again leaves the name waiting for where it goes.
+        if let Some(before) = self.switching.take() {
+            if self.backend.pending_session == self.session_file() {
+                self.pending_name.move_to(self.conversation, before);
+            }
+            self.conversation = before;
+        }
         self.reconnecting = false;
         self.backend.stderr.clear();
         #[cfg(test)]
@@ -491,6 +504,8 @@ impl SessionView {
         self.activity.remote_turn = Default::default();
         self.todo.apply(Vec::new());
         self.session_name = None;
+        // A name the old backend never answered goes to this one.
+        self.pending_name.resend();
         self.title = None;
         self.capture = None;
         self.usage.compacting = false;
@@ -744,12 +759,15 @@ impl SessionView {
     }
 
     pub(super) fn workspace_linked(&mut self, cx: &mut Context<Self>) {
+        // A switch asked of the backend before this one is never answered.
+        self.switching = None;
         // The server already asked for state and messages. A loss before
         // its snapshot would fail any requests we sent now, including a
         // queued prompt or switch, even if the attachment later recovers.
         if matches!(self.backend.status, BackendStatus::Ready(Link::Remote(_))) {
             self.awaiting_workspace_snapshot = true;
             self.remote_shown = None;
+            self.remote_start = None;
             return;
         }
         self.sync_genui_mode(cx);

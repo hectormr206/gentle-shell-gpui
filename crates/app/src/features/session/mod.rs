@@ -254,6 +254,19 @@ pub struct SessionView {
     /// settled (all but the last, which may have been mid-turn), and a hash
     /// of its session id and them (`rpc::conversation_key`).
     remote_shown: Option<(usize, u64)>,
+    /// The same snapshot's start, as [`Self::remote_shown`] hashes it but
+    /// counting its first message even when it is the last: only to tell
+    /// another conversation in a state without a session id, never whether
+    /// the view continues.
+    remote_start: Option<(usize, u64)>,
+    /// The session id the latest state (`get_state`, a snapshot's) said,
+    /// with the conversation count it was said in: a snapshot of another
+    /// session is another conversation, unless the tab already counted one
+    /// on its own since (`/new`, `/clone`, a fork, a switch).
+    session_seen: Option<(u64, String)>,
+    /// The attachment whose snapshot the tab applied last: while it is
+    /// still the server session's live one, the tab is attached again.
+    snapshot_attachment: Option<u64>,
     composer: Entity<TextareaState>,
     /// The composer has the keyboard: its border takes the accent.
     composer_focused: bool,
@@ -329,8 +342,15 @@ pub struct SessionView {
     /// Where each skill comes from, by command name (`skill:…`).
     skill_sources: HashMap<String, SkillSource>,
     session_name: Option<String>,
+    /// A name given here that its agent hasn't answered yet: shown over
+    /// `session_name`, and sent once the agent is up ([`Self::rename`]).
+    pending_name: gentle_core::session_name::PendingName,
     session_file: Option<PathBuf>,
     fork_pending: bool,
+    /// A switch to another session (`switch_session`, `/new`, `/clone`) is
+    /// on its way, asked in this conversation: the agent still holds it, so
+    /// a name given meanwhile waits for the answer.
+    switching: Option<u64>,
     /// Which conversation the tab shows, counting each time another one
     /// replaces it on this backend (`/new`, `/clone`, switching to
     /// another session); a restart or resume on the same one keeps it.
@@ -604,6 +624,9 @@ impl SessionView {
             keep_running: false,
             end_remote: false,
             remote_shown: None,
+            remote_start: None,
+            session_seen: None,
+            snapshot_attachment: None,
             composer,
             composer_focused: false,
             voice_provisional: None,
@@ -641,8 +664,10 @@ impl SessionView {
             skill_dirs: Vec::new(),
             skill_sources: HashMap::new(),
             session_name: None,
+            pending_name: Default::default(),
             session_file: None,
             fork_pending: false,
+            switching: None,
             conversation: 0,
             title: None,
             restored_title: None,
@@ -848,14 +873,17 @@ impl SessionView {
             .unwrap_or_else(|| ui::split_path(&self.cwd).1)
     }
 
-    /// What the conversation is about, when something says so: the session's
-    /// name (`/name`, the one a model wrote from the first prompt, or the one
-    /// Gentle Shell gives it from the task the agent declared), the title an
-    /// extension set, the title a restored tab had, else the first prompt's
-    /// first line until one of those arrives.
+    /// What the conversation is about, when something says so: a name given
+    /// here its agent hasn't answered yet, the session's name (`/name`, the
+    /// one a model wrote from the first prompt, or the one Gentle Shell gives
+    /// it from the task the agent declared), the title an extension set, the
+    /// title a restored tab had, else the first prompt's first line until one
+    /// of those arrives.
     pub fn named_title(&self) -> Option<String> {
-        self.session_name
-            .clone()
+        self.pending_name
+            .shown(self.conversation)
+            .map(str::to_string)
+            .or_else(|| self.session_name.clone())
             .or_else(|| self.title.clone())
             .or_else(|| self.restored_title.clone())
             .or_else(|| {

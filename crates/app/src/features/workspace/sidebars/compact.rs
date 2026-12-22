@@ -17,7 +17,7 @@ use crate::shared::language;
 // Tiles are smaller than the rail and centered in it, so the column keeps
 // a margin on each side and a badge on a tile's corner stays inside it.
 const RAIL_INSET: f32 = 2.;
-const TILE_WIDTH: f32 = 28.;
+pub(super) const TILE_WIDTH: f32 = 28.;
 const TILE_HEIGHT: f32 = 28.;
 const SESSION_HEIGHT: f32 = 24.;
 const GROUP_GAP: f32 = 6.;
@@ -229,6 +229,7 @@ impl Workspace {
                         list = list.child(
                             h_flex()
                                 .id(SharedString::from(format!("compact-pane-{tab_id}-{leaf}")))
+                                .debug_selector(move || format!("compact-pane-{tab_id}-{leaf}"))
                                 .role(Role::Tab)
                                 .aria_label(title)
                                 .aria_selected(selected)
@@ -264,6 +265,11 @@ impl Workspace {
                                     needs_you,
                                     cx.reduce_motion(),
                                 ))
+                                // Beside the tile of the pane being renamed,
+                                // as a single pane tab's is: only one matches.
+                                .when_some(self.pane_rename_input(index, pane, cx), |d, field| {
+                                    d.child(rail_rename_float("compact-tab-rename", field))
+                                })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(pane) = pane {
                                         this.reveal_pane(pane, window, cx);
@@ -332,7 +338,12 @@ impl Workspace {
                                 ),
                             ))
                         },
-                    );
+                    )
+                    // The rail has no room for the field: it floats beside
+                    // the tile, as a project group's does.
+                    .when_some(self.tab_rename_input(&tab, cx), |d, field| {
+                        d.child(rail_rename_float("compact-tab-rename", field))
+                    });
                 list = list.child(self.tab_row_behavior(row, &tab, cx));
             }
             // An empty workspace keeps its button, or expanding it would

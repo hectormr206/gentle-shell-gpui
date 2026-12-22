@@ -1549,4 +1549,36 @@ mod tests {
         });
         ws.read_with(&cx, |ws, _| assert!(ws.group_rename.is_none()));
     }
+
+    /// In the icon rail, a group's rename field floats beside its tile and
+    /// starts where the agent panel does.
+    #[::gpui::test]
+    fn renaming_a_group_from_the_icon_rail_lines_up_with_the_agent_panel(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| _ = window.draw(cx));
+        };
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.spaces[0].project_group = Some("G".into());
+                ws.set_tab_layout(super::super::TabLayout::Vertical, cx);
+                ws.set_sidebar_compact(true, cx);
+                ws.start_group_rename("G".into(), window, cx);
+            })
+        });
+        draw(&mut cx);
+        draw(&mut cx);
+        let field = cx
+            .debug_bounds("compact-group-rename")
+            .expect("the field is on screen");
+        let panel = cx
+            .debug_bounds("sidebar-adjacent-body")
+            .expect("the agent panel is on screen");
+        assert_eq!(
+            field.left(),
+            panel.left() - px(super::super::responsive::ROW_GAP / 2.),
+            "the field starts in the middle of the gap before the agent panel"
+        );
+    }
 }

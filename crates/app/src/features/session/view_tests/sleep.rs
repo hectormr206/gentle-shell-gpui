@@ -19,7 +19,7 @@ use crate::features::remote::{self, SavedMachine};
 use crate::features::session::{ReadRequest, ReadSupport};
 
 /// The session the tab follows, and the machine whose server it is.
-const SESSION: &str = "s1";
+pub(super) const SESSION: &str = "s1";
 
 /// The attachment number the played host tags the tab's Desktop requests
 /// with.
@@ -32,7 +32,7 @@ const DEADLINE: Duration = Duration::from_secs(10);
 
 /// A session as a server that hibernates lists it: asleep or awake, and idle
 /// either way.
-fn listed(hibernated: bool) -> SessionInfo {
+pub(super) fn listed(hibernated: bool) -> SessionInfo {
     SessionInfo {
         hibernated,
         activity: Some(wire::Activity::Idle),
@@ -53,11 +53,11 @@ fn pair() -> (Connection, Connection) {
 }
 
 /// What the tab sent on its session, in order.
-struct Played {
-    session: Arc<RemoteSession>,
+pub(super) struct Played {
+    pub(super) session: Arc<RemoteSession>,
     items: async_channel::Receiver<Incoming>,
     host: async_channel::Receiver<Value>,
-    sent: Vec<Value>,
+    pub(super) sent: Vec<Value>,
     _host: Connection,
     /// The machine's own connection's other end, kept open.
     _machine: Connection,
@@ -65,7 +65,7 @@ struct Played {
 
 /// The app paired with a machine whose server lists `sessions`, and a tab
 /// following [`SESSION`] there, attached through a played connection.
-fn tab(
+pub(super) fn tab(
     sessions: Vec<SessionInfo>,
     cx: &mut TestAppContext,
 ) -> (Entity<SessionView>, Played, &mut VisualTestContext) {
@@ -123,10 +123,27 @@ fn tab(
 }
 
 impl Played {
+    /// Attach the session again through a new played connection, as the
+    /// app does once its machine is back after [`RemoteSession::lost`].
+    pub(super) fn reattach(&mut self) {
+        let (app_side, host_side) = pair();
+        self.session.attach(Arc::new(app_side));
+        self.host = host_side.incoming();
+        self._host = host_side;
+    }
+
     /// Hand the tab what its host sent and collect what it sends, until
     /// nothing moves.
-    fn settle(&mut self, view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+    pub(super) fn settle(&mut self, view: &Entity<SessionView>, cx: &mut VisualTestContext) {
         self.settle_answering(view, cx, false);
+    }
+
+    /// Hand the tab what its host sent so far, before any task waiting on
+    /// a response runs: a reply the connection lost reaches the tab after
+    /// what came on the next attachment.
+    pub(super) fn deliver_first(&mut self, view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+        let items: Vec<Incoming> = std::iter::from_fn(|| self.items.try_recv().ok()).collect();
+        view.update_in(cx, |view, window, cx| view.handle_batch(items, window, cx));
     }
 
     /// [`Self::settle`], with a host that answers the tab's Desktop channel
@@ -199,7 +216,7 @@ impl Played {
     }
 
     /// What the tab sent of `kind`.
-    fn sent_of(&self, kind: &str) -> Vec<Value> {
+    pub(super) fn sent_of(&self, kind: &str) -> Vec<Value> {
         self.sent
             .iter()
             .filter(|message| message["type"] == kind)

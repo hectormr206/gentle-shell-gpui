@@ -126,6 +126,7 @@ impl SessionView {
             return;
         }
         let attempt = self.start_waking(cx);
+        let asked = self.conversation;
         self.request(json!({"type": "get_state"}), cx, move |this, result, _| {
             if this.wake_attempt != attempt {
                 return;
@@ -133,6 +134,7 @@ impl SessionView {
             this.waking = None;
             if let Some(state) = this.report(result) {
                 this.apply_state(&state);
+                this.state_answered_in(asked, &state);
             }
         });
     }

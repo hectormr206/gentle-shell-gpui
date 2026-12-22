@@ -259,7 +259,7 @@ impl Workspace {
                         let tab_menu = TabMenu {
                             space: self.current,
                             id: tab.id,
-                            can_rename: kind == PaneKind::Agent && tab.is_built(),
+                            can_rename: kind == PaneKind::Agent,
                             pinned: tab.pinned,
                             can_up: false,
                             can_down: false,
