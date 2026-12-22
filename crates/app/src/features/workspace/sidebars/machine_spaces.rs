@@ -4743,6 +4743,16 @@ mod tests {
             local_and_listed(cx, "one-dialog", CloseChoice::Ask);
         let tabs = tab_count(&workspace, &mut cx);
         assert!(asking(&mut cx));
+        let title = workspace.read_with(&cx, |ws, _| {
+            let pane = ws.spaces[0].tabs[0].leaves()[0];
+            ws.panes[&pane].title.clone()
+        });
+        let warning = cx.update(|_, cx| {
+            super::super::super::panes::close_warnings(&[], std::slice::from_ref(&title), cx)
+        });
+        assert!(warning.contains(title.as_ref()), "{warning}");
+        let shown: &'static str = format!("remote-close-warnings: {warning}").leak();
+        assert!(cx.debug_bounds(shown).is_some(), "{shown}");
         answer(&mut cx, "remote-close-cancel");
         assert_eq!(tab_count(&workspace, &mut cx), tabs);
         assert!(closed_ids(&saved, &received, &mut cx).is_empty());
@@ -4869,5 +4879,146 @@ mod tests {
         assert!(closed_ids(&saved, &received, &mut cx).is_empty());
         let (close, _) = sent(&received_here, "close");
         assert_eq!(close["session"], "mine");
+    }
+
+    // ── What a close may rely on ─────────────────────────────────────────
+
+    /// Connected again but not listed yet: the sessions held are the old
+    /// ones, so what they are doing isn't known.
+    fn reconnected(
+        cx: &mut VisualTestContext,
+        saved: &SavedMachine,
+    ) -> std::sync::mpsc::Receiver<serde_json::Value> {
+        use std::io::BufRead as _;
+
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection =
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Unix(ours), "box".into())
+                .unwrap();
+        let (out, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(message) = serde_json::from_str(&line) {
+                    let _ = out.send(message);
+                }
+            }
+        });
+        cx.update(|_, cx| {
+            let hello = pi_rpc::remote::plain::hello();
+            remote::reconnect(&saved.fingerprint, Some(connection), &hello, cx);
+        });
+        draw(cx);
+        received
+    }
+
+    #[gpui_kit::test]
+    fn a_row_closed_before_the_new_list_is_asked_about(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, saved, _scratch, _old) = served(cx, "relist-row", two_sessions());
+        draw(&mut cx);
+        let received = reconnected(&mut cx, &saved);
+        close_row(&mut cx, "sidebar-close-remote-session-0-0-1");
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_selection_closed_before_the_new_list_is_asked_about(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, saved, _scratch, _old) = served(cx, "relist-sel", two_sessions());
+        draw(&mut cx);
+        let received = reconnected(&mut cx, &saved);
+        close_both(&mut cx);
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    /// End, then cancel the local warning: nothing stays armed, so closing
+    /// the agent's pane by keyboard asks again.
+    #[gpui_kit::test]
+    fn an_end_given_up_on_is_asked_again_by_the_keyboard(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received) = served(cx, "disarmed", two_sessions());
+        let _agent = open_played(&workspace, &saved, "second", &mut cx);
+        let (agent, id) = workspace.read_with(&cx, |ws, _| {
+            (ws.focused_pane().unwrap(), ws.spaces[0].tabs[0].id)
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let what = (
+                    crate::shared::pane::PaneKind::Terminal,
+                    std::env::temp_dir(),
+                );
+                ws.split(
+                    crate::shared::pane::SplitAxis::Horizontal,
+                    Some(what),
+                    false,
+                    window,
+                    cx,
+                );
+                let shell = ws.focused_pane().unwrap();
+                ws.panes.get_mut(&shell).unwrap().running = true;
+                ws.close_tab_by_id(id, window, cx);
+            })
+        });
+        draw(&mut cx);
+        assert!(asking(&mut cx));
+        let end = center(&mut cx, "remote-close-end");
+        cx.simulate_click(end, gpui_kit::Modifiers::none());
+        draw(&mut cx);
+        assert!(dialog(&mut cx) && !asking(&mut cx), "the local warning");
+        cx.simulate_keystrokes("escape");
+        draw(&mut cx);
+        assert!(!dialog(&mut cx));
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.focus_pane(agent, window, cx);
+                ws.on_close_pane(&super::super::super::ClosePane, window, cx);
+            })
+        });
+        draw(&mut cx);
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    /// An agent joins a selected tab while the question is up: End was not
+    /// said of it, so it is asked again.
+    #[gpui_kit::test]
+    fn an_agent_the_question_did_not_cover_is_asked_about(cx: &mut TestAppContext) {
+        let mut sessions = working_sessions();
+        sessions.push(SessionInfo {
+            activity: Some(pi_rpc::remote::relay::Activity::Idle),
+            ..listed("third", Some("/srv/x"))
+        });
+        let (workspace, mut cx, saved, _scratch, received) = served(cx, "uncovered", sessions);
+        let _first = open_played(&workspace, &saved, "first", &mut cx);
+        close_both(&mut cx);
+        assert!(asking(&mut cx));
+        let first = workspace.read_with(&cx, |ws, _| ws.focused_pane().unwrap());
+        let _third = open_played(&workspace, &saved, "third", &mut cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let joined = ws.spaces[0].tabs[ws.spaces[0].active].id;
+                ws.reveal_pane(first, window, cx);
+                ws.drop_tab_on_pane(
+                    joined,
+                    first,
+                    super::super::super::DropZone::Right,
+                    window,
+                    cx,
+                );
+            })
+        });
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            let tab = ws.spaces[0]
+                .tabs
+                .iter()
+                .find(|t| t.leaves().contains(&first));
+            assert_eq!(tab.unwrap().leaves().len(), 2, "the agent joined the tab");
+        });
+        let end = center(&mut cx, "remote-close-end");
+        cx.simulate_click(end, gpui_kit::Modifiers::none());
+        draw(&mut cx);
+        assert!(asking(&mut cx), "asked again");
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
     }
 }

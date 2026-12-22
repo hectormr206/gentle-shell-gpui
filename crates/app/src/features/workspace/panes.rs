@@ -1665,15 +1665,7 @@ impl Workspace {
         if self.end_relay_pane(pane, window, cx) {
             return;
         }
-        let unsaved = self.unsaved_titles([pane], cx);
-        let busy = self.busy_titles([pane], cx);
-        if unsaved.is_empty() && busy.is_empty() {
-            self.close_pane_now(pane, window, cx);
-        } else {
-            self.confirm_close(unsaved, busy, window, cx, move |this, window, cx| {
-                this.close_pane_now(pane, window, cx)
-            });
-        }
+        self.close_agent_pane(pane, window, cx);
     }
 
     /// Explicit close of a relay shell waits for the relay to end it.
@@ -1873,13 +1865,13 @@ impl Workspace {
             self.close_unbuilt_tab(space, index, window, cx);
             return;
         }
-        if self.ask_remote_close(space, index, window, cx) {
+        let Some(answer) = self.ask_remote_close(space, index, window, cx) else {
             return;
-        }
+        };
         let leaves = self.spaces[space].tabs[index].leaves();
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
         let busy = self.busy_titles(leaves, cx);
-        self.close_tab_after_checks(space, index, unsaved, busy, window, cx);
+        self.close_tab_after_checks(space, index, (unsaved, busy), answer, window, cx);
     }
 
     /// Close tab `index` once its unsaved files and busy agents were settled:
@@ -1888,12 +1880,13 @@ impl Workspace {
         &mut self,
         space: usize,
         index: usize,
-        unsaved: Vec<SharedString>,
-        busy: Vec<SharedString>,
+        (unsaved, busy): (Vec<SharedString>, Vec<SharedString>),
+        answer: gentle_core::remote_tab_close::RemoteTabClose,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if unsaved.is_empty() && busy.is_empty() {
+            self.settle_remote_close(space, index, answer, cx);
             self.request_tab_close(space, index, window, cx);
             return;
         }
@@ -1912,6 +1905,7 @@ impl Workspace {
                 .get(space)
                 .and_then(|s| s.tabs.iter().position(|t| t.id == id));
             if let Some(index) = index {
+                this.settle_remote_close(space, index, answer, cx);
                 this.request_tab_close(space, index, window, cx);
             }
         };
