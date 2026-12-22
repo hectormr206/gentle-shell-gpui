@@ -3,6 +3,7 @@
 //! persisted workspaces; no second tab model is created. The sidebar itself
 //! is drawn in `sidebars/`.
 
+use super::session_menu::{Entry, SessionRow, SessionRowAction};
 use super::*;
 use crate::shared::language;
 
@@ -266,6 +267,66 @@ impl Workspace {
             .child(Icon::new(icon).small())
             .child(div().min_w_0().truncate().child(label))
             .test_support()
+    }
+
+    /// Pin, rename, move and close one tab of the shown workspace. Sidebar
+    /// rows keep Move up / Move down; horizontal tabs use `compact` to omit
+    /// them.
+    pub(super) fn tab_actions_menu(
+        menu: PopupMenu,
+        weak: WeakEntity<Self>,
+        tab: TabMenu,
+        cx: &App,
+    ) -> PopupMenu {
+        Self::session_row_menu(menu, weak, SessionRow::Tab(tab), cx)
+    }
+
+    /// The menu of a session's row, whatever its kind: the lines
+    /// [`SessionRow::entries`] keeps of the one action list.
+    pub(super) fn session_row_menu(
+        menu: PopupMenu,
+        weak: WeakEntity<Self>,
+        row: SessionRow,
+        cx: &App,
+    ) -> PopupMenu {
+        use SessionRowAction as A;
+        let pinned = matches!(&row, SessionRow::Tab(tab) if tab.pinned);
+        row.entries().into_iter().fold(menu, |menu, entry| {
+            let Entry::Item(action, enabled) = entry else {
+                return menu.separator();
+            };
+            let item = match action {
+                A::Pin => PopupMenuItem::new(if pinned {
+                    language::text(cx, "workspace.tabs.unpin")
+                } else {
+                    language::text(cx, "workspace.tabs.pin")
+                })
+                .icon(Icon::new(if pinned {
+                    IconName::PinOff
+                } else {
+                    IconName::Pin
+                })),
+                A::Rename => PopupMenuItem::new(language::text(cx, "workspace.menu.rename"))
+                    .icon(Icon::new(IconName::Pencil)),
+                A::MoveUp => PopupMenuItem::new(language::text(cx, "workspace.tabs.move_up"))
+                    .icon(Icon::new(IconName::ArrowUp)),
+                A::MoveDown => PopupMenuItem::new(language::text(cx, "workspace.tabs.move_down"))
+                    .icon(Icon::new(IconName::ArrowDown)),
+                A::LeaveRunning => {
+                    PopupMenuItem::new(language::text(cx, "workspace.tabs.leave_running"))
+                        .icon(Icon::new(IconName::Unlink))
+                }
+                // With no tab to close, it ends what the row shows.
+                A::Close => PopupMenuItem::new(language::text(cx, row.close_text()))
+                    .icon(Icon::new(IconName::X)),
+            };
+            let (weak, row) = (weak.clone(), row.clone());
+            menu.item(item.disabled(!enabled).on_click(move |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.run_session_action(&row, action, window, cx)
+                });
+            }))
+        })
     }
 
     /// Right-click on empty space of the tab area: create a workspace or
