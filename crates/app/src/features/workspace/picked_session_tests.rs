@@ -385,6 +385,24 @@ impl Played {
     }
 }
 
+/// Agents on an older Gentle Shell than the terminal's are told in the bell,
+/// with both versions.
+#[gpui::test]
+fn an_older_gentle_shell_than_the_terminals_is_told_in_the_bell(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _) = restored(cx);
+    let versions = ("5.1.0".to_owned(), "5.8.0-main.d2c64e0".to_owned());
+    act(&workspace, &mut cx, |ws, _, cx| {
+        ws.notice_older_shell(&versions, false, cx)
+    });
+    workspace.read_with(&cx, |ws, cx| {
+        let notices = ws.notices.read(cx);
+        assert_eq!(notices.unread(), 1);
+        let message = &notices.iter().next().unwrap().message;
+        assert!(message.contains("5.1.0"), "{message}");
+        assert!(message.contains("5.8.0-main.d2c64e0"), "{message}");
+    });
+}
+
 /// Save the conversation `id` of `cwd` in the agent home of this (isolated)
 /// process, as Pi names it.
 fn save(id: &str, cwd: &std::path::Path) -> std::path::PathBuf {
@@ -478,6 +496,52 @@ fn a_pick_leaves_every_open_conversation_alone(cx: &mut TestAppContext) {
         let tabs: Vec<_> = ws.spaces[1].tabs.iter().map(|tab| tab.id).collect();
         assert_eq!(tabs, [21]);
     });
+}
+
+/// A tab whose session closed on its machine can't go on with it: picking its
+/// conversation in a new agent there opens it in that one. While the machine
+/// still lists the session, a pick brings the stopped tab, which can restart.
+#[gpui::test]
+fn a_pick_passes_over_a_tab_whose_session_closed_on_its_machine(cx: &mut TestAppContext) {
+    if super::isolate_test_homes(
+        "features::workspace::picked_session_tests::a_pick_passes_over_a_tab_whose_session_closed_on_its_machine",
+    ) {
+        return;
+    }
+    let mut played = Played::new(cx);
+    played.servers[1]
+        .runs
+        .push(("run1".into(), "blank1".into()));
+    played.follows("run0");
+    played.front_shows(Some("one"));
+    let stopped = played.front();
+    played.follows("run1");
+    played.front_shows(None);
+    let fresh = played.front();
+
+    let refused = json!({"type": "error", "session": "run0",
+        "message": "there is no such session"});
+    played.servers[1].end.send(&refused).unwrap();
+    played.until("the first one stopped", |ws, cx| {
+        let mut agents = ws.panes.values().filter_map(|pane| pane.session.as_ref());
+        agents.any(|agent| agent.read(cx).stopped())
+    });
+    played.pick("one");
+    assert_eq!(played.front(), stopped, "its machine still lists it");
+
+    played.act(|ws, window, cx| ws.go_to_tab(fresh, window, cx));
+    played.servers[1].runs.retain(|(run, _)| run != "run0");
+    let sessions = played.servers[1].sessions();
+    played.servers[1].end.send(&sessions).unwrap();
+    let machine = played.machine.clone();
+    played.until("its session gone", |_, cx| {
+        super::all_sessions::session_ref(&machine, "run0", cx).is_none()
+    });
+    played.pick("one");
+    assert_eq!(played.front(), fresh);
+    played.front_shows(Some("one"));
+    let switched = [("run1".to_owned(), "one".to_owned())];
+    assert_eq!(played.servers[1].switches, switched);
 }
 
 /// The same on another machine: the tab that follows a session there keeps

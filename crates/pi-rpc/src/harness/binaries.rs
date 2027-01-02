@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use ring::digest::{SHA256, digest};
 
 use crate::LaunchSpec;
+use crate::desktop_rpc::PersonaMode;
 
 /// The gentle-ai to generate with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +32,34 @@ pub struct Binaries {
     pub design: Option<DesignSkills>,
     /// Whether there is all that Engram needs to set itself up for Claude.
     pub engram_setup: bool,
+    /// The persona the user chose for Gentle Shell, as gentle-ai names it.
+    pub persona: &'static str,
+}
+
+/// The persona chosen in `config`, Gentle Shell's config folder. All the
+/// projects share the harness, so a project's own choice isn't in it.
+fn persona(config: &Path) -> &'static str {
+    let chosen = std::fs::read(config.join("persona.json")).ok();
+    let chosen = chosen.and_then(|file| serde_json::from_slice::<serde_json::Value>(&file).ok());
+    match chosen.as_ref().and_then(|chosen| chosen["mode"].as_str()) {
+        Some("neutral") => "neutral",
+        _ => "gentleman",
+    }
+}
+
+/// The persona new sessions of Claude and Antigravity begin with.
+pub fn chosen_persona() -> &'static str {
+    persona(&crate::home::this_computer_homes().config)
+}
+
+/// Keeps the choice of `mode` where Gentle Shell keeps it.
+pub fn choose_persona(mode: PersonaMode) -> std::io::Result<()> {
+    keep_persona(&crate::home::this_computer_homes().config, mode)
+}
+
+fn keep_persona(config: &Path, mode: PersonaMode) -> std::io::Result<()> {
+    let file = format!("{{\n  \"mode\": \"{}\"\n}}\n", mode.as_str());
+    crate::remote::write_private(config, "persona.json", file.as_bytes())
 }
 
 /// Gentle Design's skill and the one it reads. They come with gentle-pi:
@@ -65,6 +94,7 @@ pub fn find(cwd: &Path) -> Result<Binaries> {
             .iter()
             .all(|name| crate::find_program(name).is_some())
             && crate::agents::bash().is_ok(),
+        persona: persona(&crate::home::this_computer_homes().config),
     })
 }
 
@@ -509,6 +539,25 @@ mod tests {
         let spec = dir.spec("bin/gentle-shell", None);
         dir.write("runtime/engram-3.7.2/engram", "");
         assert_eq!(engram(None, &spec, false), None);
+    }
+
+    #[test]
+    fn the_persona_is_the_one_chosen_for_gentle_shell() {
+        let dir = TempDir::new();
+        assert_eq!(persona(&dir.0), "gentleman");
+        for (file, expected) in [
+            (r#"{"mode": "neutral"}"#, "neutral"),
+            (r#"{"mode": "gentleman"}"#, "gentleman"),
+            (r#"{"mode": "another"}"#, "gentleman"),
+            ("not json", "gentleman"),
+        ] {
+            dir.write("persona.json", file);
+            assert_eq!(persona(&dir.0), expected, "{file}");
+        }
+        for mode in [PersonaMode::Neutral, PersonaMode::Gentleman] {
+            keep_persona(&dir.0, mode).unwrap();
+            assert_eq!(persona(&dir.0), mode.as_str());
+        }
     }
 
     /// They may be missing from the PATH.

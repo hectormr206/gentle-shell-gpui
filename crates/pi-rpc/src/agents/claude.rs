@@ -3,26 +3,28 @@
 //! (`initialize`, `set_model`, `interrupt`, ...). Its login is its own: it is
 //! never read here, and claude says itself when there is none.
 
+mod peers;
 mod project;
 mod tools;
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead as _, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use super::grants::{self, Guard};
+use super::guard::{self, Verdict};
 use super::pi::{End, Pi, Usage};
 use super::questions::{Next, Questions};
-use super::subagents::Task;
+use super::subagents::{Task, role};
 use super::tools::{ENGRAM, STOPPED, is_memory};
 use super::{
     ALLOW, ALLOW_EDITS, ALLOW_SESSION, Agent, Answer, DENY, Dialog, Link, Message, Model,
-    NotSignedIn, Options, Reply, Spec, permission_title, roles, uuid,
+    NotSignedIn, Options, Reply, SUPER_YOLO, Spec, now_ms, permission_title, roles, uuid,
 };
 
 pub(super) const SPEC: Spec = Spec {
@@ -135,6 +137,16 @@ impl Claude {
     /// it would give it every tool of its MCP servers there.
     fn answers_itself(&self) -> bool {
         self.options.is_super_yolo_role() && roles::has_some_mcp(&self.options.role_tools)
+    }
+
+    /// Whether nothing is to be asked: a role of a `super-yolo` session, or a
+    /// session in it that the user isn't leaving.
+    fn is_super_yolo(&self, pi: &Pi) -> bool {
+        let leaving = self
+            .asked
+            .values()
+            .any(|asked| matches!(asked, Asked::Mode { mode, .. } if mode != SUPER_YOLO));
+        self.options.is_super_yolo_role() || pi.mode == SUPER_YOLO && !leaving
     }
 
     fn ask(&mut self, link: &mut Link, request: Value, asked: Asked) {
@@ -273,11 +285,15 @@ impl Claude {
             deny(link, id, "Your role doesn't have this tool.");
             return;
         }
+        let args = tools::args(tool, &input);
         // Also where it runs without asking: a rule of the project's, what
         // claude guards or a policy can make it ask.
-        if self.options.is_super_yolo_role() {
-            allow(link, id, &input, &[]);
-            return;
+        if self.is_super_yolo(pi) {
+            match guard::judge(name, &args, request) {
+                Verdict::Allow => return allow(link, id, &input, &[]),
+                Verdict::Deny(why) => return deny(link, id, &why),
+                Verdict::Ask => {}
+            }
         }
         // `--strict-mcp-config`: no other server can have that name.
         if self.options.mcp_config.is_some() && memory.is_some_and(|tool| is_memory(tool, &input)) {
@@ -285,7 +301,6 @@ impl Claude {
             return;
         }
         let about = request["description"].as_str();
-        let args = tools::args(tool, &input);
         let title = permission_title(name, &args, about);
         let suggested = &request["permission_suggestions"];
         let always = for_session(suggested);
@@ -493,6 +508,11 @@ impl Claude {
     /// Results of tools, or a message claude takes in. Everything else in a
     /// `user` record is claude talking to the model.
     fn user(&mut self, record: &Value, pi: &mut Pi) {
+        // Another session wrote it, not the user.
+        if let Some(message) = peers::received(&record["origin"], now_ms()) {
+            pi.custom(message);
+            return;
+        }
         if record["isReplay"] == true {
             if let Some(id) = record["uuid"].as_str() {
                 pi.delivered(id);
@@ -593,7 +613,7 @@ impl Claude {
         let text = |key: &str| record[key].as_str();
         let Some(id) = text("task_id") else { return };
         if text("subtype") == Some("task_started") && text("task_type") == Some("local_agent") {
-            let agent = text("subagent_type").unwrap_or("general-purpose");
+            let agent = role(text("subagent_type"), text("prompt"));
             pi.subagents
                 .add(Task::new(id, agent, text("description"), text("prompt")));
             if let Some(call) = text("tool_use_id") {
@@ -698,9 +718,7 @@ impl Claude {
 /// all that was said too: nothing else of it is to be told.
 fn saved_cost(native: &str) -> f64 {
     let saved = || {
-        let own = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty());
-        let own = own.map(PathBuf::from);
-        let own = own.or_else(|| Some(std::env::home_dir()?.join(".claude")))?;
+        let own = peers::config_dir()?;
         let name = format!("{native}.jsonl");
         let mut projects = std::fs::read_dir(own.join("projects")).ok()?.flatten();
         let file = projects.find_map(|project| File::open(project.path().join(&name)).ok())?;
@@ -1115,7 +1133,7 @@ fn claude_mode(mode: &str) -> &'static str {
         // Edits go by themselves and the rest still asks: the nearest it has
         // to ordinary work running freely.
         "yolo" => "acceptEdits",
-        "super-yolo" => "bypassPermissions",
+        SUPER_YOLO => "bypassPermissions",
         _ => "default",
     }
 }
@@ -1126,7 +1144,7 @@ fn pi_mode(mode: &str) -> &'static str {
     match mode {
         "auto" => "auto",
         "acceptEdits" => "yolo",
-        "bypassPermissions" => "super-yolo",
+        "bypassPermissions" => SUPER_YOLO,
         _ => "normal",
     }
 }
