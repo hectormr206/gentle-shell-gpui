@@ -252,9 +252,9 @@ const READY_SCRIPT: &str = r#"(function(){
 if(location.href==="about:blank")return;
 var shows=false,styles=document.getElementsByTagName("style"),told=-1,ended=[];
 function held(){
-return Array.prototype.some.call(document.querySelectorAll('head link[rel~="stylesheet" i][href]:not([href=""])'),function(link){
+return Array.prototype.some.call(document.querySelectorAll('head link[rel~="stylesheet" i][href]:not([href=""]):not([rel~="alternate" i])'),function(link){
 return !link.sheet&&ended.indexOf(link)<0&&!link.disabled&&
-/^(text\/css)?$/i.test(link.type.trim())&&matchMedia(link.media).matches})}
+/^\s*(text\/css\s*(;.*)?)?$/i.test(link.type)&&matchMedia(link.media).matches})}
 function tell(){
 if(!window.ipc||held())return;
 shows=shows||!!document.body&&document.body.innerText.trim()!=="";
