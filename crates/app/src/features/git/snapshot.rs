@@ -33,7 +33,7 @@ pub(crate) fn hold_inventory(top: Folder, old: Arc<GitSnapshot>) -> std::thread:
             INVENTORIES.release_on_request(key, top, release);
             started.send(()).unwrap();
             requested
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(std::time::Duration::from_secs(60))
                 .unwrap();
             Some(old)
         });
@@ -343,8 +343,8 @@ mod tests {
         let second = super::super::tests::stat_dirty_repo("index-second").unwrap();
         let third = super::super::tests::stat_dirty_repo("index-third").unwrap();
         // Only a blocked read may reach this. The waits below cover up to seven
-        // sequential Git runs, each cut off at `passive_git`'s 5 s budget; in
-        // the full suite on Windows one run has taken almost 4 s.
+        // sequential Git runs; in the full suite on Windows one has taken more
+        // than 5 s.
         let timeout = Duration::from_secs(60);
         let progress = std::thread::scope(|threads| {
             let (checking, blocked) = mpsc::channel();
@@ -421,7 +421,7 @@ mod tests {
                 INVENTORIES.release_on_request(key, top, selected);
                 reader = Some(threads.spawn(|| observe(opened, None)));
                 joined
-                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .recv_timeout(std::time::Duration::from_secs(60))
                     .unwrap();
                 change();
                 Some(Arc::default())
