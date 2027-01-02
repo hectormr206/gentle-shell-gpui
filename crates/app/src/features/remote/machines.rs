@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use gentle_core::alert_timing::Listing;
 use gentle_core::remote_machines::{self, HostOffer, Machine as Saved, NewMachine, ServerAddress};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
@@ -832,17 +833,32 @@ impl Machine {
         remote_machines::ignore_case(self.os.as_deref())
     }
 
+    /// What its list says of `session` for the turn-ended alert; `None` when
+    /// it lists the session without saying what it does (an older server).
+    pub(crate) fn turn_listing(&self, session: &str) -> Option<Listing> {
+        if self.state != State::Connected || !self.listed {
+            return Some(Listing::Offline);
+        }
+        let listed = self.sessions.iter().find(|row| row.id == session);
+        let Some(info) = listed.filter(|info| !info.hibernated) else {
+            return Some(Listing::Gone);
+        };
+        let activity = activity_of(info.activity?);
+        let generation = info.generation;
+        // Idle since its server started again (the mark goes when it runs).
+        if info.restored && activity == remote_machines::Activity::Idle {
+            return Some(Listing::Restored { generation });
+        }
+        Some(Listing::Session {
+            activity,
+            generation,
+        })
+    }
+
     /// How its session `info` reads now: what it does, or, while this
     /// machine is unreachable, what it did when last seen.
     pub fn status(&self, info: &SessionInfo) -> Option<remote_machines::SessionStatus> {
-        use pi_rpc::remote::relay::Activity as Wire;
-        use remote_machines::Activity;
-        let activity = info.activity.map(|activity| match activity {
-            Wire::Working => Activity::Working,
-            Wire::Idle => Activity::Idle,
-            Wire::Waiting => Activity::Waiting,
-            Wire::Error => Activity::Error,
-        });
+        let activity = info.activity.map(activity_of);
         remote_machines::session_status(
             activity,
             info.since,
@@ -1011,6 +1027,16 @@ impl Machine {
             .iter()
             .filter_map(|follower| follower.session.upgrade())
             .collect()
+    }
+}
+
+fn activity_of(activity: wire::Activity) -> remote_machines::Activity {
+    use remote_machines::Activity;
+    match activity {
+        wire::Activity::Working => Activity::Working,
+        wire::Activity::Idle => Activity::Idle,
+        wire::Activity::Waiting => Activity::Waiting,
+        wire::Activity::Error => Activity::Error,
     }
 }
 
@@ -1899,6 +1925,15 @@ pub(crate) fn terminal_machine<'a>(
     };
     let name = machine.map_or(name, |machine| machine.saved.name.as_str());
     Err(language::text(cx, why).replace("{}", name))
+}
+
+/// The sessions the machine whose key is `fingerprint` now lists.
+#[cfg(test)]
+pub(crate) fn set_session_list(fingerprint: &str, sessions: Vec<SessionInfo>, cx: &mut App) {
+    if let Some(machine) = machine(fingerprint, cx) {
+        machine.sessions = sessions;
+        cx.refresh_windows();
+    }
 }
 
 pub(crate) fn set_terminal_list(fingerprint: &str, terminals: Vec<TerminalInfo>, cx: &mut App) {

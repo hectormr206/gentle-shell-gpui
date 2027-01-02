@@ -47,6 +47,18 @@ impl Identity {
         asked
     }
 
+    /// Whether a switch is yet to be answered: the backend still shows the
+    /// conversation before it.
+    pub fn switching(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// How many switches are yet to be answered.
+    #[cfg(test)]
+    pub fn pending(&self) -> usize {
+        self.pending.len()
+    }
+
     /// Whether the switch `asked` still waits for its answer.
     pub fn awaits(&self, asked: u64) -> bool {
         self.pending.iter().any(|(id, _)| *id == asked)

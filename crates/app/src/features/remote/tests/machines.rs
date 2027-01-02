@@ -146,12 +146,17 @@ fn add(link: &str, cx: &mut TestAppContext) -> Option<String> {
     add_error(cx)
 }
 
+/// Wait until the pairing is over, the list has a machine and every machine
+/// is connected. An empty list is not "connected": while the pairing runs
+/// the machine is not listed yet, and `all` over nothing holds.
 fn connected(cx: &mut TestAppContext) {
     wait_for(cx, "connected", |remote| {
-        remote
-            .machines()
-            .iter()
-            .all(|machine| machine.state == MachineState::Connected)
+        !remote.adding_machine()
+            && !remote.machines().is_empty()
+            && remote
+                .machines()
+                .iter()
+                .all(|machine| machine.state == MachineState::Connected)
     });
 }
 

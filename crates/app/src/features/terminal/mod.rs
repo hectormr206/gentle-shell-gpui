@@ -303,6 +303,9 @@ pub struct TerminalView {
     /// went down on: released on the same link, opening the same thing,
     /// without leaving that cell, it opens (S15 of PR #1310).
     pressed_link: Option<(usize, links::Target, Pos, Side)>,
+    /// A left press on a web link the pane kept from a program that takes
+    /// the mouse, until its release: none of its drag is reported.
+    kept_press: bool,
     /// Where the pointer is, while it is over the pane: the hover follows
     /// a path that moves under it.
     pointer: Rc<Cell<Option<Point<Pixels>>>>,
@@ -817,6 +820,7 @@ impl TerminalView {
             hovered_link: Rc::new(Cell::new(None)),
             link_menu: None,
             pressed_link: None,
+            kept_press: false,
             pointer: Rc::new(Cell::new(None)),
             cell: Some((font_size, ui::terminal_mono(), metrics)),
             selecting: false,
@@ -1673,19 +1677,30 @@ impl TerminalView {
         window.focus(&self.focus_handle, cx);
         let reports = self.modes().intersects(Mode::MOUSE_MODE);
         let selecting = event.button == MouseButton::Left && (!reports || event.modifiers.shift);
-        if selecting {
-            let (point, side) = self.grid_point(event.position);
-            // A plain press on a link may open it: released on the same
-            // link, without leaving the cell it went down on.
-            self.pressed_link = (event.click_count == 1 && !event.modifiers.shift)
+        // A plain press on a link may open it: released on the same link,
+        // without leaving the cell it went down on.
+        let link =
+            (event.button == MouseButton::Left && event.click_count == 1 && !event.modifiers.shift)
                 .then(|| hovered_path(&self.link_bounds.borrow(), event.position))
                 .flatten()
                 .and_then(|(link, _)| {
+                    let (point, side) = self.grid_point(event.position);
                     self.links
                         .borrow()
                         .span(link)
                         .map(|span| (link, span.target(), point, side))
                 });
+        // A web link's is the pane's even from a program that takes the
+        // mouse, which hears nothing of it.
+        let kept = reports
+            && !event.modifiers.modified()
+            && matches!(&link, Some((_, links::Target::Web(url), ..)) if links::opens_in_browser(url));
+        if event.button == MouseButton::Left {
+            self.kept_press = kept;
+            self.pressed_link = link.filter(|_| selecting || kept);
+        }
+        if selecting {
+            let (point, side) = self.grid_point(event.position);
             let mut term = self.term.lock();
             match term.selection.as_mut() {
                 Some(selection) if event.modifiers.shift => selection.update(point, side),
@@ -1698,6 +1713,11 @@ impl TerminalView {
                     term.selection = Some(Selection::new(ty, point, side));
                 }
             }
+        } else if kept {
+            // A left release the program never got is owed no more.
+            self.reported_buttons
+                .retain(|(button, ..)| *button != MouseButton::Left);
+            self.reported_move = None;
         } else if reports && !event.modifiers.shift {
             let (row, col, _) = self.geometry.borrow().cell_at(event.position);
             // One button's release is not another's: a new gesture reports
@@ -1746,8 +1766,22 @@ impl TerminalView {
                 self.hovered_link.set(link);
                 cx.notify();
             }
-            self.show_link_menu(hovered_link, window, cx);
+            self.show_hovered_link_menu(hovered_link, window, cx);
             let mode = self.modes();
+            if self.kept_press {
+                match event.pressed_button {
+                    Some(MouseButton::Left) => {
+                        // Off its cell it is no click; either half is
+                        // the same cell.
+                        let (point, _) = self.grid_point(event.position);
+                        self.pressed_link.take_if(|(_, _, at, _)| *at != point);
+                        return;
+                    }
+                    // Released where the pane never heard it.
+                    None => self.kept_press = false,
+                    Some(_) => {}
+                }
+            }
             // Only a button the program saw pressed drags: in all-motion
             // mode (1003) the engine sets no drag flag.
             let held = event.pressed_button.filter(|button| {
@@ -1834,6 +1868,7 @@ impl TerminalView {
             return;
         }
         self.selecting = false;
+        self.kept_press = false;
         let link = self.pressed_link.take().filter(|(link, target, ..)| {
             // The link in the pressed cell is the pressed one only while it
             // opens what the pressed one opened.
@@ -1889,11 +1924,73 @@ impl TerminalView {
         }
     }
 
+    /// [`Self::show_link_menu`] for where the pointer is now: off the links,
+    /// an open menu stays while the pointer is on it or within a row of it,
+    /// and its link is still shown. A pointer the pane no longer knows is on
+    /// the menu: leaving the pane any other way closed it.
+    fn show_hovered_link_menu(
+        &mut self,
+        hovered: Option<(usize, Bounds<Pixels>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let held = hovered.is_none()
+            && self.link_menu.as_ref().is_some_and(|open| {
+                self.pointer
+                    .get()
+                    .is_none_or(|position| open.holds(position))
+                    // A concealed link keeps its span and has no bounds.
+                    && self
+                        .link_bounds
+                        .borrow()
+                        .iter()
+                        .any(|(_, link)| *link == open.link)
+                    && self
+                        .links
+                        .borrow()
+                        .span(open.link)
+                        .is_some_and(|span| span.target() == open.target)
+            });
+        if !held {
+            self.show_link_menu(hovered, window, cx);
+        }
+    }
+
+    /// Where the menu of a link drawn at `bounds` opens: under it, by the
+    /// pointer, a row to its left so that straight down meets an entry.
+    fn link_menu_position(&self, bounds: Bounds<Pixels>) -> Point<Pixels> {
+        let x = self.pointer.get().map_or(bounds.left(), |pointer| {
+            (pointer.x - self.geometry.borrow().cell.height)
+                .max(bounds.left())
+                .min(bounds.right())
+        });
+        point(x, bounds.bottom())
+    }
+
+    /// The pointer moved along the open menu's link: once past the menu's
+    /// sides, or on another of the link's rows, the menu follows it.
+    fn follow_pointer(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        let position = self.link_menu_position(bounds);
+        let margin = self.geometry.borrow().cell.height / 2.;
+        let pointer = self.pointer.get();
+        let Some(open) = self.link_menu.as_mut() else {
+            return;
+        };
+        let under = pointer.zip(*open.frame.borrow()).is_none_or(|(at, frame)| {
+            at.x >= frame.left() + margin && at.x <= frame.right() - margin
+        });
+        if (!under || open.position.y != position.y) && open.position != position {
+            open.position = position;
+            cx.notify();
+        }
+    }
+
     /// S12: the menu over the link under the pointer. The one open stays
     /// while it is for the same link, another link's replaces it, and off
     /// the links, or with the pointer, it closes. It opens under the link,
-    /// from its left edge, and takes the keyboard from nobody (PR #1310,
-    /// round 4): the pointer entering it does, [`entered_link_menu`].
+    /// by the pointer, which it follows along the link, and takes the
+    /// keyboard from nobody (PR #1310, round 4): the pointer entering it
+    /// does, [`entered_link_menu`].
     fn show_link_menu(
         &mut self,
         hovered: Option<(usize, Bounds<Pixels>)>,
@@ -1909,10 +2006,11 @@ impl TerminalView {
         // The one open stays while it is for the same link: its place in the
         // row's links and what it opens (S15 of PR #1310).
         if let Some(open) = self.link_menu.as_ref()
-            && hovered
-                .as_ref()
-                .is_some_and(|(link, target, ..)| *link == open.link && target == &open.target)
+            && let Some((link, target, _, bounds)) = &hovered
+            && *link == open.link
+            && target == &open.target
         {
+            self.follow_pointer(*bounds, cx);
             return;
         }
         // A menu replacing one that had the keyboard gets it and whose it
@@ -1985,7 +2083,7 @@ impl TerminalView {
             link,
             target,
             previous,
-            position: point(bounds.left(), bounds.bottom()),
+            position: self.link_menu_position(bounds),
             frame: Rc::new(RefCell::new(None)),
             reach: self.geometry.borrow().cell.height,
             _events: events,
@@ -2121,7 +2219,7 @@ impl TerminalView {
             .get()
             .and_then(|position| hovered_path(&self.link_bounds.borrow(), position));
         self.hovered_link.set(hovered.map(|(link, _)| link));
-        self.show_link_menu(hovered, window, cx);
+        self.show_hovered_link_menu(hovered, window, cx);
     }
 
     /// S15 (PR #1310): an open menu is for the link under the pointer as
@@ -2135,7 +2233,7 @@ impl TerminalView {
             .pointer
             .get()
             .and_then(|position| hovered_path(&self.link_bounds.borrow(), position));
-        self.show_link_menu(hovered, window, cx);
+        self.show_hovered_link_menu(hovered, window, cx);
     }
 
     /// `button` pressed or released at a cell, as the program's modes encode
@@ -3091,6 +3189,7 @@ impl Render for TerminalView {
         let link_bounds = self.link_bounds.clone();
         let link_hovered = self.hovered_link.clone();
         let selecting = self.selecting;
+        let menu_open = self.link_menu.is_some();
         // A remote shell's paths are on another computer: never links.
         let link_cwd = if !self.is_remote() {
             self.link_folders()
@@ -3152,10 +3251,13 @@ impl Render for TerminalView {
                 // S12, S23 (PR #1310): the menu follows a link that moves under
                 // a resting pointer, and opens for one the disk just made
                 // under it, once this frame says where the links are. A
-                // pointer the pane no longer knows moves nothing.
+                // pointer the pane no longer knows moves nothing. An open menu
+                // is checked on every frame: its link may be gone while the
+                // pointer rests off it or on the menu.
                 let hovered_link = frame.hovered_link;
                 let moved_link = link_hovered.replace(hovered_link) != hovered_link;
-                if pointer.get().is_some() && !selecting && (moved_link || hovered_link.is_some()) {
+                let pointed = pointer.get().is_some() && (moved_link || hovered_link.is_some());
+                if !selecting && (menu_open || pointed) {
                     _window.defer(_cx, move |window, cx| {
                         let _ = menu_owner.update(cx, |this, cx| {
                             if moved_link {
@@ -7806,7 +7908,8 @@ bind '"\C-v": "handed\n"'
         cx.run_until_parked();
         assert_eq!(open(&cx), Some(0), "the pointer on the menu keeps it open");
 
-        let nowhere = on("nope/missing.rs", &cx, &view);
+        // Further than a row from the menu: within that, it stays.
+        let nowhere = cell_point(&view, &cx, 6, 40);
         cx.simulate_mouse_move(nowhere, None, Modifiers::none());
         cx.run_until_parked();
         assert_eq!(open(&cx), None, "it closes off the links and the menu");
@@ -8034,6 +8137,153 @@ bind '"\C-v": "handed\n"'
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The menu of a long link opens by the pointer, follows it along the
+    /// link, stays on the way down to its entry, closes far from it and
+    /// stays inside the window.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_long_links_menu_opens_by_the_pointer_and_can_be_reached(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let url = format!("https://e.com/{}", "a".repeat(136));
+        let (view, mut cx, _rx, _events) = linked_pane(cx, &dir);
+        program_wrote(&view, &mut cx, format!("\r\nsee {url} now").as_bytes());
+        in_folder(&view, &mut cx, &dir);
+        cx.simulate_resize(gpui::size(px(330.), px(400.)));
+        in_folder(&view, &mut cx, &dir);
+        let open = |cx: &VisualTestContext| view.read_with(cx, |view, _| view.link_menu.is_some());
+        let menu = |cx: &mut VisualTestContext| {
+            cx.debug_bounds("terminal-link-menu")
+                .expect("the menu is drawn")
+        };
+        let hover = |cx: &mut VisualTestContext, at| {
+            cx.simulate_mouse_move(at, None, Modifiers::none());
+            cx.run_until_parked();
+        };
+        let width = cx.update(|window, _| window.viewport_size().width);
+        // The link's own box: the narrower window moved its row.
+        let link = view.read_with(&cx, |view, _| view.link_bounds.borrow()[0].0);
+        let on_column =
+            |column: usize| point(link.left() + px(2. * (column - 4) as f32), link.center().y);
+
+        // Near the right end: by the pointer, inside the window.
+        let right = on_column(150);
+        hover(&mut cx, right);
+        let drawn = menu(&mut cx);
+        assert!(
+            drawn.left() <= right.x && right.x <= drawn.right(),
+            "{drawn:?} {right:?}"
+        );
+        assert!(drawn.right() <= width, "{drawn:?} {width:?}");
+
+        // Along the link it moves with the pointer.
+        let left = on_column(20);
+        hover(&mut cx, left);
+        let drawn = menu(&mut cx);
+        assert!(
+            drawn.left() <= left.x && left.x <= drawn.right(),
+            "{drawn:?} {left:?}"
+        );
+        let middle = on_column(90);
+        hover(&mut cx, middle);
+        let drawn = menu(&mut cx);
+        assert!(
+            drawn.left() < middle.x && middle.x < drawn.right(),
+            "{drawn:?} {middle:?}"
+        );
+
+        // Straight down, a few pixels at a time, to the entry.
+        let mut at = middle;
+        while at.y < drawn.top() + px(17.) {
+            at.y += px(3.);
+            hover(&mut cx, at);
+            assert!(open(&cx), "open at {at:?}");
+        }
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url(), Some(url));
+
+        // Beside the menu, within a row of it, it stays; far away it closes.
+        hover(&mut cx, middle);
+        let drawn = menu(&mut cx);
+        hover(&mut cx, point(drawn.left() - px(6.), drawn.top() + px(6.)));
+        assert!(open(&cx), "within a row of the menu");
+        let far = on_column(20) + point(px(0.), px(192.));
+        hover(&mut cx, far);
+        assert!(!open(&cx), "far from it");
+
+        // A link that is no longer there takes its menu with it.
+        hover(&mut cx, middle);
+        assert!(open(&cx));
+        program_wrote(&view, &mut cx, b"\x1b[2J");
+        in_folder(&view, &mut cx, &dir);
+        assert!(!open(&cx), "its link is gone");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A pane with a web link on row 1, its menu open under the pointer.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn open_web_menu(
+        cx: &mut gpui::TestAppContext,
+        dir: &std::path::Path,
+    ) -> (Entity<super::TerminalView>, VisualTestContext) {
+        let (view, mut cx, _rx, _events) = linked_pane(cx, dir);
+        program_wrote(&view, &mut cx, b"\r\nsee https://e.com/a now");
+        in_folder(&view, &mut cx, dir);
+        let at = cell_point(&view, &cx, 1, 10);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        assert!(view.read_with(&cx, |view, _| view.link_menu.is_some()));
+        (view, cx)
+    }
+
+    /// With the pointer resting off the link, beside its menu or on it, a
+    /// link the program cleared takes its menu with it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_cleared_link_closes_the_menu_the_pointer_rests_by(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        for on_menu in [false, true] {
+            let (view, mut cx) = open_web_menu(cx, &dir);
+            let drawn = cx
+                .debug_bounds("terminal-link-menu")
+                .expect("the menu is drawn");
+            let at = if on_menu {
+                drawn.center()
+            } else {
+                point(drawn.center().x, drawn.bottom() + px(6.))
+            };
+            cx.simulate_mouse_move(at, None, Modifiers::none());
+            cx.run_until_parked();
+            let open =
+                |cx: &VisualTestContext| view.read_with(cx, |view, _| view.link_menu.is_some());
+            // Redrawn as it was, the menu stays.
+            in_folder(&view, &mut cx, &dir);
+            assert!(open(&cx), "on the menu: {on_menu}");
+            program_wrote(&view, &mut cx, b"\x1b[2J");
+            in_folder(&view, &mut cx, &dir);
+            assert!(!open(&cx), "on the menu: {on_menu}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A link redrawn concealed (SGR 8) has nothing to see or point at: its
+    /// menu closes.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_concealed_link_closes_its_menu(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx) = open_web_menu(cx, &dir);
+        program_wrote(
+            &view,
+            &mut cx,
+            b"\x1b[2;1H\x1b[8msee https://e.com/a now\x1b[0m",
+        );
+        in_folder(&view, &mut cx, &dir);
+        assert!(view.read_with(&cx, |view, _| view.link_menu.is_none()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The labels of the open link menu's entries, as the pane built them.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn open_link_menu_labels(
@@ -8098,6 +8348,135 @@ bind '"\C-v": "handed\n"'
         assert!(events.borrow().is_empty(), "the host was told nothing");
         assert!(reports(&rx).is_empty(), "the click was not the program's");
         assert!(view.read_with(&cx, |view, _| view.link_menu.is_none()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The pane with `url` alone on row 1, from column 4.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn web_pane(
+        cx: &mut gpui::TestAppContext,
+        dir: &std::path::Path,
+        url: &str,
+    ) -> (
+        Entity<super::TerminalView>,
+        VisualTestContext,
+        rio_vt::corcovado::channel::Receiver<rio_vt::event::Msg>,
+    ) {
+        let (view, mut cx, rx, _events) = linked_pane(cx, dir);
+        program_wrote(&view, &mut cx, format!("\r\nsee {url} now").as_bytes());
+        in_folder(&view, &mut cx, dir);
+        (view, cx, rx)
+    }
+
+    /// With mouse reporting on, a plain click on a web link opens it and the
+    /// program hears nothing of it; a press released elsewhere opens nothing
+    /// and leaves no button down.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_plain_click_on_a_web_link_opens_it_while_the_program_takes_the_mouse(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = linked_folder();
+        for (modes, url) in [
+            ("\x1b[?1000h\x1b[?1006h", "https://e.com/a"),
+            ("\x1b[?1000h\x1b[?1002h\x1b[?1006h", "https://e.com/b"),
+            ("\x1b[?1003h\x1b[?1006h", "https://e.com/c"),
+        ] {
+            let (view, mut cx, rx) = web_pane(cx, &dir, url);
+            program_wrote(&view, &mut cx, modes.as_bytes());
+            in_folder(&view, &mut cx, &dir);
+            let before = cx.opened_url();
+            let at = cell_point(&view, &cx, 1, 10);
+            let off = cell_point(&view, &cx, 5, 40);
+            cx.simulate_mouse_move(at, None, Modifiers::none());
+            cx.run_until_parked();
+            reports(&rx);
+
+            // Dragged off and released elsewhere.
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(off, Some(MouseButton::Left), Modifiers::none());
+            cx.simulate_mouse_up(off, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(cx.opened_url(), before, "{modes:?}: nothing opened");
+            assert!(reports(&rx).is_empty(), "{modes:?}: the drag was kept");
+            assert_eq!(selection(&view, &cx), (None, false));
+
+            cx.simulate_mouse_move(at, None, Modifiers::none());
+            cx.run_until_parked();
+            reports(&rx);
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(at, Some(MouseButton::Left), Modifiers::none());
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(cx.opened_url().as_deref(), Some(url), "{modes:?}");
+            assert!(reports(&rx).is_empty(), "{modes:?}: the click was kept");
+            assert_eq!(selection(&view, &cx), (None, false));
+
+            // No button is left down: the next click elsewhere is whole.
+            cx.simulate_mouse_down(off, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(off, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+            let heard = reports(&rx);
+            assert!(
+                heard.contains(&"\x1b[<0;41;6M".to_string())
+                    && heard.contains(&"\x1b[<0;41;6m".to_string()),
+                "{modes:?}: {heard:?}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A click that drifts across the middle of its cell is still a click:
+    /// it has not left the cell.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_kept_click_that_stays_in_its_cell_opens_the_link(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, rx) = web_pane(cx, &dir, "https://e.com/a");
+        program_wrote(&view, &mut cx, b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        in_folder(&view, &mut cx, &dir);
+        let middle = cell_point(&view, &cx, 1, 10);
+        let width = view.read_with(&cx, |view, _| view.geometry.borrow().cell.width);
+        let at = middle - gpui_kit::point(width * 0.1, px(0.));
+        let across = middle + gpui_kit::point(width * 0.1, px(0.));
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+        reports(&rx);
+
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(across, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(across, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some("https://e.com/a"));
+        assert!(reports(&rx).is_empty(), "the click was kept");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A click with a modifier or another button on a web link stays the
+    /// program's.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn a_modified_or_right_click_on_a_web_link_stays_the_programs(cx: &mut gpui::TestAppContext) {
+        let dir = linked_folder();
+        let (view, mut cx, rx) = web_pane(cx, &dir, "https://e.com/a");
+        program_wrote(&view, &mut cx, b"\x1b[?1000h\x1b[?1006h");
+        in_folder(&view, &mut cx, &dir);
+        let at = cell_point(&view, &cx, 1, 10);
+        for (button, modifiers, code) in [
+            (MouseButton::Left, Modifiers::control(), 16),
+            (MouseButton::Left, Modifiers::alt(), 8),
+            (MouseButton::Left, Modifiers::command(), 0),
+            (MouseButton::Right, Modifiers::none(), 2),
+        ] {
+            cx.simulate_mouse_down(at, button, modifiers);
+            cx.simulate_mouse_up(at, button, modifiers);
+            cx.run_until_parked();
+            assert_eq!(
+                reports(&rx),
+                [format!("\x1b[<{code};11;2M"), format!("\x1b[<{code};11;2m")]
+            );
+        }
+        assert_eq!(cx.opened_url(), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

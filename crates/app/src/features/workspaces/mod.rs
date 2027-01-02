@@ -148,6 +148,19 @@ pub enum MachineItem {
     Terminal(String),
 }
 
+/// The order the person gave the rows of one of another machine's lists, on
+/// this computer only, applied over the machine's own
+/// (`gentle_core::remote_machines::manual_order`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedMachineOrder {
+    /// The machine's key (its fingerprint) in the machine list.
+    pub machine: String,
+    /// The list: a machine workspace (`w:<root>`) or a folder group
+    /// (`f:<folder>`).
+    pub container: String,
+    pub items: Vec<MachineItem>,
+}
+
 /// A message written in the Command center and not sent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedMessage {
@@ -514,6 +527,12 @@ pub struct SavedState {
     /// Where other machines' sessions and shells were dragged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub machine_pins: Vec<SavedMachinePin>,
+    /// The folder groups folded under other machines, by machine and folder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed_machine_folders: Vec<String>,
+    /// Rows of other machines' lists put in an order by hand.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machine_orders: Vec<SavedMachineOrder>,
     /// The other machines folded in the sidebar, by fingerprint.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folded_machines: Vec<String>,
@@ -557,6 +576,10 @@ struct SavedStateOnDisk {
     #[serde(default, deserialize_with = "known_entries")]
     machine_pins: Vec<SavedMachinePin>,
     #[serde(default)]
+    closed_machine_folders: Vec<String>,
+    #[serde(default, deserialize_with = "known_entries")]
+    machine_orders: Vec<SavedMachineOrder>,
+    #[serde(default)]
     folded_machines: Vec<String>,
     #[serde(default, deserialize_with = "known_or_none")]
     command_center: Option<Vec<serde_json::Value>>,
@@ -583,6 +606,8 @@ impl From<SavedStateOnDisk> for SavedState {
             project_groups: state.project_groups,
             machine_workspaces: state.machine_workspaces,
             machine_pins: state.machine_pins,
+            closed_machine_folders: state.closed_machine_folders,
+            machine_orders: state.machine_orders,
             folded_machines: state.folded_machines,
             command_center: state
                 .command_center
@@ -621,6 +646,8 @@ impl Default for SavedState {
             project_groups: Vec::new(),
             machine_workspaces: Vec::new(),
             machine_pins: Vec::new(),
+            closed_machine_folders: Vec::new(),
+            machine_orders: Vec::new(),
             folded_machines: Vec::new(),
             command_center: Vec::new(),
         }

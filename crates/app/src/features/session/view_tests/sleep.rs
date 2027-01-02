@@ -138,10 +138,28 @@ pub(super) fn tab(
 }
 
 impl Played {
+    /// Attach the session again through a new played connection, as the
+    /// app does once its machine is back after [`RemoteSession::lost`].
+    pub(super) fn reattach(&mut self) {
+        let (app_side, host_side) = pair();
+        self.app = Arc::new(app_side);
+        self.session.attach(self.app.clone());
+        self.host = host_side.incoming();
+        self._host = host_side;
+    }
+
     /// Hand the tab what its host sent and collect what it sends, until
     /// nothing moves.
     pub(super) fn settle(&mut self, view: &Entity<SessionView>, cx: &mut VisualTestContext) {
         self.settle_answering(view, cx, false);
+    }
+
+    /// Hand the tab what its host sent so far, before any task waiting on
+    /// a response runs: a reply the connection lost reaches the tab after
+    /// what came on the next attachment.
+    pub(super) fn deliver_first(&mut self, view: &Entity<SessionView>, cx: &mut VisualTestContext) {
+        let items: Vec<Incoming> = std::iter::from_fn(|| self.items.try_recv().ok()).collect();
+        view.update_in(cx, |view, window, cx| view.handle_batch(items, window, cx));
     }
 
     /// [`Self::settle`], with a host that answers the tab's Desktop channel
@@ -188,9 +206,16 @@ impl Played {
                 std::thread::sleep(Duration::from_millis(1));
             } else {
                 marks += 1;
-                marked = true;
                 let mark = json!({"type": MARK, "n": marks});
-                self.app.send(&mark).expect("the played connection is open");
+                if self.app.send(&mark).is_ok() {
+                    marked = true;
+                } else if self.host.is_closed() && self.host.is_empty() {
+                    // Lost: nothing leaves any more, and the far end closes
+                    // once all that did is here.
+                    return;
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
         }
     }

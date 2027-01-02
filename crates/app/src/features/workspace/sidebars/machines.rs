@@ -10,8 +10,10 @@
 //! whose folder holds its own (`remote_machines::place_sessions`), where
 //! opening it gives a tab attached to it and its × stops it.
 
+use super::super::session_menu::GroupRow;
+use super::UnderMachine;
 use super::machine_spaces::MachineList;
-use super::parts::{INDENT, ROW};
+use super::parts::{INDENT, ROW, RowChrome};
 use super::*;
 use crate::features::remote::{
     self, MachineState, SavedMachine, SessionRef, StartTerminal, TerminalInfo,
@@ -20,10 +22,60 @@ use crate::features::terminal::{INITIAL_GRID, TerminalView};
 use crate::features::workspaces::MachineItem;
 use gentle_core::remote_machines::{self as machines, Placement, SessionStatus, Tone};
 
+/// A session row's indent under its machine: its icon lines up with a
+/// terminal row's.
+const MACHINE_ROW_INDENT: f32 = 2.;
+
 /// Whether this computer's folders compare without case: its own file
 /// system doesn't tell `Repo` from `repo` apart. Another machine's folders
 /// compare as its own system says (`Machine::ignore_case`).
 const IGNORE_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// What a row under a machine shows.
+#[derive(Clone)]
+pub(in super::super) enum MachineTarget {
+    Session(SessionRef),
+    /// A shell of `machine`: in `pane` while open here.
+    Shell {
+        machine: String,
+        id: String,
+        pane: Option<PaneId>,
+    },
+}
+
+/// A row under a machine, as last drawn.
+pub(in super::super) struct MachineRow {
+    /// Its tab's id, else one made from what it shows ([`row_id`]).
+    pub id: usize,
+    pub target: MachineTarget,
+    /// Its tab is the one on screen.
+    pub shown: bool,
+}
+
+/// The machine and item `target`'s row shows.
+pub(in super::super) fn row_item(target: &MachineTarget) -> (String, MachineItem) {
+    match target {
+        MachineTarget::Session(at) => {
+            (at.machine.clone(), MachineItem::Session(at.session.clone()))
+        }
+        MachineTarget::Shell { machine, id, .. } => {
+            (machine.clone(), MachineItem::Terminal(id.clone()))
+        }
+    }
+}
+
+/// The id of a row with no tab: stable across frames, and apart from the
+/// tabs', which count up from zero.
+pub(in super::super) fn row_id(machine: &str, item: &MachineItem) -> usize {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    let mut hasher = DefaultHasher::new();
+    machine.hash(&mut hasher);
+    match item {
+        MachineItem::Session(id) => (0u8, id).hash(&mut hasher),
+        MachineItem::Terminal(id) => (1u8, id).hash(&mut hasher),
+    }
+    hasher.finish() as usize | (1 << (usize::BITS - 1))
+}
 
 /// One of this machine's sessions no tab holds, as the sidebar lists it.
 pub(super) struct Detached {
@@ -70,7 +122,11 @@ type Listed = (
 );
 
 impl Workspace {
-    fn relay_terminal<'a>(&self, pane: PaneId, cx: &'a App) -> Option<(&'a str, &'a TerminalView)> {
+    pub(super) fn relay_terminal<'a>(
+        &self,
+        pane: PaneId,
+        cx: &'a App,
+    ) -> Option<(&'a str, &'a TerminalView)> {
         let terminal = self.panes.get(&pane)?.terminal_view()?.read(cx);
         Some((terminal.relay_machine()?, terminal))
     }
@@ -94,6 +150,9 @@ impl Workspace {
     /// The Machines section, while another machine is saved; while
     /// searching, only the machines and sessions that match.
     pub(super) fn machines_section(&self, cx: &mut Context<Self>) -> Option<Div> {
+        // Filled again by each row drawn below.
+        self.tab_list.machine_rows.borrow_mut().clear();
+        self.tab_list.machine_places.borrow_mut().clear();
         let state = remote::get(cx)?;
         let query = self.tab_search.read(cx).value().trim().to_lowercase();
         let found = |text: &str| query.is_empty() || text.to_lowercase().contains(&query);
@@ -285,19 +344,42 @@ impl Workspace {
                         .iter()
                         .filter_map(|session| session.status.as_ref().map(|status| status.tone)),
                 );
-                guide = guide.child(self.remote_folder_row(
-                    key,
-                    &group.folder,
-                    count,
-                    folder_open,
-                    tone,
-                    cx,
-                ));
+                let plus = (connection == MachineState::Connected).then(|| {
+                    let among = group.sessions.iter().map(|s| s.id.clone()).collect();
+                    let id = format!("machine-folder-new-session-{ix}-{n}");
+                    let path = &group.folder.path;
+                    self.machine_plus(id, &saved.fingerprint, path, Some(among), cx)
+                });
+                let menu = GroupRow::Folder {
+                    machine: saved.fingerprint.clone(),
+                    path: group.folder.path.clone(),
+                    connected: connection == MachineState::Connected,
+                };
+                guide = guide.child(
+                    self.remote_folder_row(
+                        key,
+                        &group.folder,
+                        count,
+                        folder_open,
+                        tone,
+                        plus,
+                        (format!("machine-folder-menu-{ix}-{n}"), menu),
+                        cx,
+                    )
+                    .debug_selector(move || format!("machine-folder-{ix}-{n}")),
+                );
                 if !folder_open {
                     continue;
                 }
                 let mut nested = Self::indent_guide();
-                for (m, session) in group.sessions.into_iter().enumerate() {
+                let container = format!("f:{}", group.folder.key);
+                let sessions = self.ordered_sessions(
+                    &saved.fingerprint,
+                    &container,
+                    group.sessions,
+                    searching,
+                );
+                for (m, session) in sessions.into_iter().enumerate() {
                     let at = session.at(&saved);
                     nested = nested.child(self.remote_session_row(
                         format!("{ix}-{n}-{m}"),
@@ -353,36 +435,62 @@ impl Workspace {
 
     /// A relay terminal open in pane `pane`, titled `title`: a click shows
     /// it, or attaches it again when its connection dropped.
+    /// A shell open here: one with its own tab is that tab's row, drawn and
+    /// wired as under a workspace; one tiled into another tab shares the
+    /// session rows' chrome and menu.
     pub(super) fn open_terminal_row(
         &self,
         pane: PaneId,
         title: SharedString,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let dragged = self.relay_terminal(pane, cx).and_then(|(owner, terminal)| {
-            let id = terminal.relay_terminal()?.1;
-            Some((owner.to_owned(), MachineItem::Terminal(id.to_owned())))
+        let Some((owner, id)) = self.relay_terminal(pane, cx).and_then(|(owner, terminal)| {
+            Some((owner.to_owned(), terminal.relay_terminal()?.1.to_owned()))
+        }) else {
+            return div().into_any_element();
+        };
+        let item = MachineItem::Terminal(id.clone());
+        let own = self.pane_location(pane).filter(|&(space, index)| {
+            self.tab_lists_under_machine(&self.spaces[space].tabs[index].state, cx)
         });
-        Self::terminal_row(
-            ("open-relay-terminal", pane).into(),
-            title.clone(),
-            self.focused_pane() == Some(pane),
-            move |this, window, cx| this.close_pane(pane, window, cx),
-            cx,
-        )
-        .debug_selector(|| "open-relay-terminal".into())
-        .map(|d| match dragged {
-            Some((owner, item)) => Self::drag_machine_item(d, owner, item, title),
-            None => d,
-        })
-        .on_click(cx.listener(move |this, _, window, cx| {
-            if let Some((owner, id)) = this.reattaches(pane, cx) {
-                this.open_relay_terminal(&owner, StartTerminal::Attach(id), None, window, cx);
-            } else {
-                this.reveal_pane(pane, window, cx);
+        let target = MachineTarget::Shell {
+            machine: owner.clone(),
+            id,
+            pane: Some(pane),
+        };
+        let entry = own.and_then(|(space, index)| {
+            let mut entry = self.all_tab_entries(space, cx).into_iter().nth(index)?;
+            entry.shown = self.focused_pane() == Some(pane);
+            entry.title = title.clone();
+            entry.under_machine = Some(UnderMachine {
+                machine: owner.clone(),
+                item: item.clone(),
+            });
+            Some(entry)
+        });
+        let row = match entry {
+            Some(entry) => {
+                self.tab_list.machine_rows.borrow_mut().push(MachineRow {
+                    id: entry.id,
+                    target,
+                    shown: entry.shown,
+                });
+                div()
+                    .flex_none()
+                    .w_full()
+                    .child(self.tab_row(&entry, MACHINE_ROW_INDENT, cx))
             }
-        }))
-        .test_support()
+            None => {
+                let selector = SharedString::from(format!("split-relay-terminal-{owner}-{pane:?}"));
+                let row = self
+                    .tabless_shell_row(selector, title.clone(), target, cx)
+                    .map(|d| Self::machine_row_drop(d, &owner, item.clone(), cx))
+                    .map(|d| Self::drag_machine_item(d, owner, item, title));
+                div().flex_none().w_full().child(row.test_support())
+            }
+        };
+        row.debug_selector(|| "open-relay-terminal".into())
+            .into_any_element()
     }
 
     /// The machine and the id of the shell of pane `pane`, whose connection
@@ -627,10 +735,12 @@ impl Workspace {
     }
 
     /// A folder of another machine as a row: a chevron that opens or closes
-    /// its sessions, its name, and how many it holds. The row a workspace of
+    /// its sessions, its name, how many it holds, and while its machine is
+    /// connected the `+` of a workspace's row (`plus`). The row a workspace of
     /// this computer gets, without what only this computer's has (its badge,
-    /// its menu, the tabs to drop on it). Its tooltip says where the folder
+    /// its right-click menu, the tabs to drop on it). Its tooltip says where the folder
     /// is, which tells two of the same name apart.
+    #[allow(clippy::too_many_arguments)]
     fn remote_folder_row(
         &self,
         key: String,
@@ -638,15 +748,21 @@ impl Workspace {
         sessions: usize,
         open: bool,
         tone: Option<Tone>,
+        plus: Option<AnyElement>,
+        (menu_id, menu): (String, GroupRow),
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let tip: SharedString = folder.path.clone().into();
+        let menu_tip: SharedString = language::text(cx, "workspace.group.menu").into();
+        let hover: SharedString = format!("sidebar-remote-folder-{key}").into();
+        let (right_menu, button_menu) = (menu.clone(), menu);
         let toggle = key.clone();
         // Folded, its sessions' most urgent state stays visible on the row.
         let tone = tone.filter(|_| !open);
         let indicator = super::tone_status(tone, cx.reduce_motion());
         h_flex()
-            .id(SharedString::from(format!("sidebar-remote-folder-{key}")))
+            .id(hover.clone())
+            .group(hover.clone())
             .role(Role::Button)
             .aria_label(folder.name.clone())
             .aria_description(super::folder_description(&folder.path, tone, cx))
@@ -671,8 +787,16 @@ impl Workspace {
                 if !this.remote_closed.remove(&toggle) {
                     this.remote_closed.insert(toggle.clone());
                 }
+                this.schedule_save(cx);
                 cx.notify();
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_group_menu(right_menu.clone(), event.position, window, cx);
+                }),
+            )
             .child(
                 Icon::new(if open {
                     IconName::ChevronDown
@@ -701,6 +825,39 @@ impl Workspace {
                     .text_color(ui::faint())
                     .child(sessions.to_string()),
             )
+            .children(plus)
+            // A project group's "…".
+            .child({
+                let selector = menu_id.clone();
+                h_flex()
+                    .id(SharedString::from(menu_id))
+                    .role(Role::Button)
+                    .aria_label(menu_tip.clone())
+                    .debug_selector(move || selector.clone())
+                    .flex_none()
+                    .size(rems(22. / 16.))
+                    .justify_center()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .invisible()
+                    .group_hover(hover, |s| s.visible())
+                    .hover(|d| d.bg(ui::surface_hover()))
+                    .child(
+                        Icon::new(IconName::Ellipsis)
+                            .xsmall()
+                            .text_color(ui::muted()),
+                    )
+                    .tooltip(move |window, cx| ui::tooltip(menu_tip.clone()).build(window, cx))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_group_menu(button_menu.clone(), event.position, window, cx);
+                        }),
+                    )
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .test_support()
+            })
     }
 
     /// One of this machine's detached sessions as a row.
@@ -1066,103 +1223,180 @@ impl Workspace {
         info: TerminalInfo,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let fingerprint = machine.to_owned();
-        let terminal = info.terminal.clone();
-        let label: SharedString = format!("{} · {}", info.cwd, terminal).into();
-        let id = SharedString::from(format!("detached-relay-terminal-{machine}-{terminal}"));
-        let owner = fingerprint.clone();
-        let dragged = (fingerprint.clone(), MachineItem::Terminal(terminal.clone()));
-        Self::terminal_row(
-            id.into(),
+        let label: SharedString = format!("{} · {}", info.cwd, info.terminal).into();
+        let id = SharedString::from(format!(
+            "detached-relay-terminal-{machine}-{}",
+            info.terminal
+        ));
+        let target = MachineTarget::Shell {
+            machine: machine.to_owned(),
+            id: info.terminal.clone(),
+            pane: None,
+        };
+        let dragged = (machine.to_owned(), MachineItem::Terminal(info.terminal));
+        self.tabless_shell_row(id, label.clone(), target, cx)
+            .debug_selector(|| "detached-relay-terminal".into())
+            .map(|d| Self::machine_row_drop(d, &dragged.0, dragged.1.clone(), cx))
+            .map(|d| Self::drag_machine_item(d, dragged.0, dragged.1, label))
+            .test_support()
+    }
+
+    /// A shell with no tab row of its own under its machine, open or not:
+    /// the session rows' chrome and menu.
+    fn tabless_shell_row(
+        &self,
+        id: SharedString,
+        label: SharedString,
+        target: MachineTarget,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let MachineTarget::Shell {
+            machine,
+            id: shell,
+            pane,
+        } = &target
+        else {
+            unreachable!("a shell's row")
+        };
+        let item = MachineItem::Terminal(shell.clone());
+        let row_id = row_id(machine, &item);
+        let shown = pane.is_some() && *pane == self.focused_pane();
+        self.tab_list.machine_rows.borrow_mut().push(MachineRow {
+            id: row_id,
+            target: target.clone(),
+            shown,
+        });
+        let entry = Self::tabless_entry(
+            row_id,
             label.clone(),
-            false,
-            move |_, window, cx| match remote::close_detached_terminal(&owner, &terminal, cx) {
-                Ok(close) => {
-                    cx.spawn_in(window, async move |this, cx| {
-                        if let Err(why) = close.await {
-                            let _ = this.update_in(cx, |_, window, cx| {
-                                window
-                                    .push_notification(Notification::warning(why.to_string()), cx);
-                            });
-                        }
-                    })
-                    .detach();
+            crate::shared::pane::PaneKind::Terminal,
+            shown,
+        );
+        let close_tip = language::text(cx, "terminal.relay.end").into();
+        let (close_target, menu_target, click_target) =
+            (target.clone(), target.clone(), target.clone());
+        let chrome = RowChrome {
+            id: id.into(),
+            tip: label.clone(),
+            icon: Self::tab_icon(&entry),
+            close_id: "close-relay-terminal".into(),
+            close_selector: "close-relay-terminal".into(),
+            close_tip,
+            close: Box::new(move |this, window, cx| this.end_shell(&close_target, window, cx)),
+            close_always: true,
+        };
+        self.row_chrome(&entry, MACHINE_ROW_INDENT, chrome, cx)
+            .role(Role::Button)
+            .aria_label(label)
+            .aria_toggled(shown.into())
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if !this.select_machine_row(row_id, event, cx) {
+                    this.open_machine_row(&click_target, window, cx)
                 }
-                Err(why) => window.push_notification(Notification::warning(why.to_string()), cx),
-            },
-            cx,
-        )
-        .debug_selector(|| "detached-relay-terminal".into())
-        .map(|d| Self::drag_machine_item(d, dragged.0, dragged.1, label))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.open_relay_terminal(
-                &fingerprint,
-                StartTerminal::Attach(info.terminal.clone()),
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_session_menu(menu_target.clone(), event.position, window, cx);
+                }),
+            )
+    }
+
+    /// A row with no tab: nothing selects, pins or renames it in place.
+    fn tabless_entry(
+        id: usize,
+        title: SharedString,
+        kind: crate::shared::pane::PaneKind,
+        shown: bool,
+    ) -> TabEntry {
+        TabEntry {
+            space: usize::MAX,
+            index: 0,
+            id,
+            pane: None,
+            title,
+            kind,
+            shown,
+            pinned: false,
+            running: false,
+            needs_you: false,
+            done_unseen: false,
+            failed: false,
+            asleep: false,
+            panes: 1,
+            todo: None,
+            under_machine: None,
+        }
+    }
+
+    /// End the shell of a row: its pane's, or one open nowhere here.
+    pub(in super::super) fn end_shell(
+        &mut self,
+        target: &MachineTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let MachineTarget::Shell { machine, id, pane } = target else {
+            return;
+        };
+        if let Some(pane) = *pane {
+            self.close_pane(pane, window, cx);
+            return;
+        }
+        match remote::close_detached_terminal(machine, id, cx) {
+            Ok(close) => {
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Err(why) = close.await {
+                        let _ = this.update_in(cx, |_, window, cx| {
+                            window.push_notification(Notification::warning(why.to_string()), cx);
+                        });
+                    }
+                })
+                .detach();
+            }
+            Err(why) => window.push_notification(Notification::warning(why.to_string()), cx),
+        }
+    }
+
+    /// What a plain click on a row under a machine does.
+    pub(in super::super) fn open_machine_row(
+        &mut self,
+        target: &MachineTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            MachineTarget::Session(at) => {
+                self.on_open_remote_session(&remote::OpenSession(at.clone()), window, cx)
+            }
+            MachineTarget::Shell {
+                pane: Some(pane), ..
+            } => self.click_open_shell(*pane, window, cx),
+            MachineTarget::Shell { machine, id, .. } => self.open_relay_terminal(
+                machine,
+                StartTerminal::Attach(id.clone()),
                 None,
                 window,
                 cx,
-            );
-        }))
-        .test_support()
+            ),
+        }
     }
 
-    fn terminal_row(
-        id: ElementId,
-        label: SharedString,
-        shown: bool,
-        end: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    /// A click on an open shell's row: attach it again when it lost its
+    /// connection and its machine still lists it, else show its pane.
+    pub(super) fn click_open_shell(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let tip = label.clone();
-        let close_tip = language::text(cx, "terminal.relay.end");
-        h_flex()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(label.clone())
-            .aria_toggled(shown.into())
-            .h(rems(ROW / 16.))
-            .min_w_0()
-            .gap_1p5()
-            .px_2()
-            .rounded_md()
-            .cursor_pointer()
-            .when(shown, |d| d.bg(ui::raised()))
-            .when(!shown, |d| d.hover(|d| d.bg(ui::surface_hover())))
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .child(
-                Icon::new(IconName::SquareTerminal)
-                    .xsmall()
-                    .text_color(if shown { ui::fg() } else { ui::muted() }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(rems(ui::SIDEBAR_TEXT_SIZE / 16.))
-                    .child(label),
-            )
-            .child(
-                h_flex()
-                    .id("close-relay-terminal")
-                    .role(Role::Button)
-                    .aria_label(close_tip.clone())
-                    .debug_selector(|| "close-relay-terminal".into())
-                    .flex_none()
-                    .size(rems(18. / 16.))
-                    .justify_center()
-                    .rounded_md()
-                    .text_color(ui::faint())
-                    .hover(|d| d.bg(ui::surface_hover()).text_color(ui::fg()))
-                    .tooltip(move |window, cx| Tooltip::new(close_tip.clone()).build(window, cx))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        end(this, window, cx);
-                    }))
-                    .child(Icon::new(IconName::X).xsmall())
-                    .test_support(),
-            )
+    ) {
+        if let Some((owner, id)) = self.reattaches(pane, cx) {
+            self.open_relay_terminal(&owner, StartTerminal::Attach(id), None, window, cx);
+        } else {
+            self.reveal_pane(pane, window, cx);
+        }
     }
 
     /// The remote session the tab shown follows, if it does.
@@ -1171,11 +1405,29 @@ impl Workspace {
         pane.session.as_ref()?.read(cx).remote_session().cloned()
     }
 
-    /// One of a machine's sessions as a 26 px row: bright while a tab
-    /// follows it, with what its agent does (working, waiting for you,
-    /// stopped). A click shows that tab, or opens one; its × ends the
-    /// session on that machine. One of this machine's, detached (`folder`:
-    /// where it runs), shows it has no tab.
+    /// The tab listed as `at`'s own row: the one whose focused pane follows
+    /// it, by workspace and tab index.
+    pub(in super::super) fn session_tab(
+        &self,
+        at: &SessionRef,
+        cx: &App,
+    ) -> Option<(usize, usize)> {
+        let pane = self.remote_session_pane(&at.machine, &at.session, cx)?;
+        let (space, index) = self.pane_location(pane)?;
+        let state = &self.spaces[space].tabs[index].state;
+        let TabState::Built { focused, .. } = state else {
+            return None;
+        };
+        (*focused == pane && self.tab_machine(state, cx).is_some()).then_some((space, index))
+    }
+
+    /// One of a machine's sessions as a row. One with its own tab is that
+    /// tab's row, drawn and wired as under a workspace. Any other draws the
+    /// same chrome; a click opens it, its menu acts as [`session_menu`] says,
+    /// and its × ends it, or closes the pane that follows it. One of this
+    /// machine's, detached (`folder`: where it runs), shows it has no tab.
+    ///
+    /// [`session_menu`]: super::super::session_menu
     pub(super) fn remote_session_row(
         &self,
         key: String,
@@ -1184,11 +1436,61 @@ impl Workspace {
         folder: Option<&str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let tone = status.as_ref().map(|status| status.tone);
+        let selector = format!("sidebar-remote-session-{key}");
+        let entry = self.session_tab(&at, cx).and_then(|(space, index)| {
+            let mut entry = self.all_tab_entries(space, cx).into_iter().nth(index)?;
+            entry.shown = space == self.current
+                && self.home.is_none()
+                && self.spaces[space].active == index
+                && self.selected_machine.as_deref() == Some(at.machine.as_str());
+            Some(entry)
+        });
+        if let Some(mut entry) = entry {
+            // Its name as the machine lists it, or one just given here.
+            entry.title = self
+                .remote_session_pane(&at.machine, &at.session, cx)
+                .and_then(|pane| self.panes.get(&pane)?.session.as_ref())
+                .and_then(|view| view.read(cx).chosen_name())
+                .map_or_else(|| at.title.clone(), str::to_string)
+                .into();
+            // What its machine says it does, heard before the tab attaches.
+            entry.running |= tone == Some(Tone::Working);
+            entry.needs_you |= tone == Some(Tone::Waiting);
+            entry.failed |= tone == Some(Tone::Error);
+            entry.asleep |= tone == Some(Tone::Asleep);
+            entry.under_machine = Some(UnderMachine {
+                machine: at.machine.clone(),
+                item: MachineItem::Session(at.session.clone()),
+            });
+            if folder.is_none() {
+                self.tab_list.machine_rows.borrow_mut().push(MachineRow {
+                    id: entry.id,
+                    target: MachineTarget::Session(at),
+                    shown: entry.shown,
+                });
+            }
+            let row = div()
+                .flex_none()
+                .w_full()
+                .debug_selector(move || selector.clone())
+                .child(self.tab_row(&entry, MACHINE_ROW_INDENT, cx));
+            // Its tab's panes under it, as under a workspace.
+            let panes = if entry.panes > 1 {
+                self.split_sidebar_rows(&entry, cx)
+            } else {
+                Vec::new()
+            };
+            return v_flex()
+                .flex_none()
+                .gap_px()
+                .child(row)
+                .children(panes)
+                .into_any_element();
+        }
+
         let pane = self.remote_session_pane(&at.machine, &at.session, cx);
         let open = pane.is_some();
-        let shown = pane.is_some()
-            && pane == self.focused_pane()
-            && self.selected_machine.as_deref() == Some(at.machine.as_str());
         let what = status
             .as_ref()
             .map(|status| format!(" · {}", status.detail))
@@ -1207,13 +1509,6 @@ impl Workspace {
         )
         .replace("{}", &named)
         .into();
-        // The same slot as a tab's: a spinner while it works, an amber dot
-        // while it waits for you, a red one once it stopped failing, a green
-        // one while its open tab finished a run unseen.
-        let tone = status.as_ref().map(|status| status.tone);
-        let finished = self.finished_unseen(pane);
-        let indicator = super::session_status(tone, finished, cx.reduce_motion());
-        let title = at.title.clone();
         let close_tip: SharedString = match folder {
             Some(_) => {
                 language::text(cx, "workspace.sidebar.detached_stop").replace("{}", &at.title)
@@ -1223,91 +1518,85 @@ impl Workspace {
                 .replace("{machine}", &at.machine_name),
         }
         .into();
-        let (machine, session) = (at.machine.clone(), at.session.clone());
+        let item = MachineItem::Session(at.session.clone());
+        let id = row_id(&at.machine, &item);
+        // This machine's detached ones are the workspaces' rows.
+        if folder.is_none() {
+            self.tab_list.machine_rows.borrow_mut().push(MachineRow {
+                id,
+                target: MachineTarget::Session(at.clone()),
+                shown: false,
+            });
+        }
+        let mut entry = Self::tabless_entry(
+            id,
+            at.title.clone().into(),
+            crate::shared::pane::PaneKind::Agent,
+            false,
+        );
+        // A run finished unseen in the split pane that follows it.
+        entry.done_unseen = self.finished_unseen(pane);
+        entry.running = tone == Some(Tone::Working);
+        entry.needs_you = tone == Some(Tone::Waiting);
+        entry.failed = tone == Some(Tone::Error);
+        entry.asleep = tone == Some(Tone::Asleep);
+        let title = entry.title.clone();
+        let close_at = at.clone();
+        let chrome = RowChrome {
+            id: SharedString::from(selector.clone()).into(),
+            tip,
+            icon: match folder {
+                Some(_) => Icon::new(IconName::Unlink).small().text_color(entry.tone()),
+                None => Self::tab_icon(&entry),
+            },
+            close_id: SharedString::from(format!("sidebar-close-remote-session-{key}")).into(),
+            close_selector: format!("sidebar-close-remote-session-{key}"),
+            close_tip,
+            close: Box::new(move |this, window, cx| {
+                this.close_session_row(close_at.clone(), window, cx)
+            }),
+            close_always: false,
+        };
         // Another machine's session: dragged onto one of its workspaces.
         let dragged = folder
             .is_none()
-            .then(|| (machine.clone(), MachineItem::Session(session.clone())));
-        let selector = format!("sidebar-remote-session-{key}");
-        h_flex()
-            .id(SharedString::from(selector.clone()))
+            .then(|| (at.machine.clone(), MachineItem::Session(at.session.clone())));
+        let menu_at = at.clone();
+        let detached = folder.is_some();
+        self.row_chrome(&entry, MACHINE_ROW_INDENT, chrome, cx)
             .debug_selector(move || selector.clone())
             .role(Role::Button)
             .aria_label(title.clone())
-            .aria_toggled(shown.into())
-            .flex_none()
-            .w_full()
-            .h(rems(ROW / 16.))
-            // The padding a terminal's row has, so their icons line up.
-            .px_2()
-            .gap_1p5()
-            .rounded_md()
-            .group("sidebar-remote-session")
+            .aria_toggled(false.into())
             .cursor_pointer()
-            .when(shown, |d| d.bg(ui::raised()))
-            .when(!shown, |d| d.hover(|d| d.bg(ui::surface_hover())))
-            .when(!self.popups_open(), |d| {
-                d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                // This machine's detached ones are the workspaces' rows.
+                if !detached && this.select_machine_row(id, event, cx) {
+                    return;
+                }
                 this.on_open_remote_session(&remote::OpenSession(at.clone()), window, cx)
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_session_menu(
+                        MachineTarget::Session(menu_at.clone()),
+                        event.position,
+                        window,
+                        cx,
+                    );
+                }),
+            )
             .map(|d| match dragged {
-                Some((machine, item)) => Self::drag_machine_item(d, machine, item, title.clone()),
+                Some((machine, item)) => {
+                    let d = Self::machine_row_drop(d, &machine, item.clone(), cx);
+                    Self::drag_machine_item(d, machine, item, title)
+                }
                 None => d,
             })
-            .child(
-                // An agent's session: the icon a local agent's tab shows.
-                Icon::new(if folder.is_some() {
-                    IconName::Unlink
-                } else {
-                    crate::shared::pane::PaneKind::Agent.icon()
-                })
-                .xsmall()
-                .text_color(if open { ui::fg() } else { ui::muted() }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(rems(ui::SIDEBAR_TEXT_SIZE / 16.))
-                    .text_color(if open { ui::fg() } else { ui::muted() })
-                    .child(title),
-            )
-            .children(indicator)
-            .child(
-                div()
-                    .id(SharedString::from(format!(
-                        "sidebar-close-remote-session-{key}"
-                    )))
-                    .role(Role::Button)
-                    .aria_label(close_tip.clone())
-                    .flex_none()
-                    .size(rems(18. / 16.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_md()
-                    .text_color(ui::faint())
-                    // The same space in every row, shown on hover.
-                    .when(!shown, |d| {
-                        d.invisible()
-                            .group_hover("sidebar-remote-session", |s| s.visible())
-                    })
-                    .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
-                    .tooltip(move |window, cx| Tooltip::new(close_tip.clone()).build(window, cx))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |_, _, window, cx| {
-                        cx.stop_propagation();
-                        if let Err(why) = remote::close_session(&machine, &session, None, cx) {
-                            window.push_notification(Notification::error(why), cx);
-                        }
-                    }))
-                    .child(Icon::new(IconName::X).xsmall())
-                    .test_support(),
-            )
             .test_support()
+            .into_any_element()
     }
 }
 
@@ -4149,7 +4438,11 @@ mod tests {
         cx.update(|window, cx| {
             workspace.update(cx, |ws, cx| {
                 let id = ws.spaces[0].tabs[0].id;
-                ws.answer_remote_tab_close(0, id, answer, remember, window, cx);
+                let leaves = ws.spaces[0].tabs[0].leaves();
+                let asking = ws.agents_of(&ws.panes_needing_answer(&leaves, cx), cx);
+                let close =
+                    super::super::super::remote_close::CloseAnswer::remembered(answer, asking);
+                ws.answer_remote_tab_close(0, id, close, remember, window, cx);
             })
         });
     }
@@ -4361,6 +4654,148 @@ mod tests {
         );
     }
 
+    /// A paired machine's agent in the middle of a turn, so closing its tab
+    /// asks "Close anyway?" after the remote question.
+    fn busy_paired_session(
+        cx: &mut TestAppContext,
+        scratch: &Scratch,
+    ) -> (
+        gpui::Entity<super::super::super::Workspace>,
+        gpui_kit::VisualTestContext,
+        std::sync::mpsc::Receiver<serde_json::Value>,
+    ) {
+        let hello = serde_json::json!({"type": "hello", "version": 1});
+        let (workspace, mut cx, at, received) = paired_session(cx, scratch, &hello);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+            })
+        });
+        (workspace, cx, received)
+    }
+
+    fn set_running(ws: &mut super::super::super::Workspace, running: bool) {
+        let pane = ws.focused_pane().unwrap();
+        ws.panes.get_mut(&pane).unwrap().running = running;
+    }
+
+    /// Close the active tab, answer the remote question with "End it" when it
+    /// is asked, and leave the "Close anyway?" warning open.
+    fn end_up_to_the_warning(
+        workspace: &gpui::Entity<super::super::super::Workspace>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) {
+        let asks = cx.update(|_, cx| remote_close::choice(cx)) == RemoteTabClose::Ask;
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                // The busy check reads the pane, so the turn starts in the
+                // same update as the close it guards.
+                set_running(ws, !asks);
+                let index = ws.spaces[0].active;
+                ws.close_tab(index, window, cx);
+            })
+        });
+        if asks {
+            cx.update(|window, cx| {
+                window.close_dialog(cx);
+                workspace.update(cx, |ws, cx| {
+                    set_running(ws, true);
+                    let id = ws.spaces[0].tabs[0].id;
+                    let leaves = ws.spaces[0].tabs[0].leaves();
+                    let asking = ws.agents_of(&ws.panes_needing_answer(&leaves, cx), cx);
+                    let close = super::super::super::remote_close::CloseAnswer::remembered(
+                        RemoteTabClose::End,
+                        asking,
+                    );
+                    ws.answer_remote_tab_close(0, id, close, false, window, cx);
+                })
+            });
+        }
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    }
+
+    /// Cancel the warning: the tab stays, and the next thing the machine
+    /// hears is the list sent after it.
+    fn cancel_the_warning(
+        workspace: &gpui::Entity<super::super::super::Workspace>,
+        cx: &mut gpui_kit::VisualTestContext,
+        received: &std::sync::mpsc::Receiver<serde_json::Value>,
+    ) {
+        cx.update(|window, cx| window.close_dialog(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| workspace.read(cx).spaces[0].tabs.len()),
+            1,
+            "the tab stays"
+        );
+        let machine = cx.update(|_, cx| {
+            remote::get(cx).unwrap().machines()[0]
+                .saved
+                .fingerprint
+                .clone()
+        });
+        let mark = mark(&machine, cx);
+        assert_eq!(let_go(received), mark);
+    }
+
+    /// Cancelling the warning cancels "End it" too.
+    #[gpui_kit::test]
+    fn cancelling_the_warning_after_end_it_sends_no_close(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-paired-end-cancel-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let (workspace, mut cx, received) = busy_paired_session(cx, &scratch);
+        end_up_to_the_warning(&workspace, &mut cx);
+        cancel_the_warning(&workspace, &mut cx, &received);
+    }
+
+    /// "End it", then "Close anyway": exactly one close.
+    #[gpui_kit::test]
+    fn accepting_the_warning_after_end_it_sends_one_close(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-paired-end-accept-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let (workspace, mut cx, received) = busy_paired_session(cx, &scratch);
+        end_up_to_the_warning(&workspace, &mut cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "close", "session": "far"})
+        );
+        assert_eq!(
+            let_go(&received),
+            serde_json::json!({"type": "detach", "session": "far"})
+        );
+        let machine = cx.update(|_, cx| {
+            remote::get(cx).unwrap().machines()[0]
+                .saved
+                .fingerprint
+                .clone()
+        });
+        let mark = mark(&machine, &mut cx);
+        assert_eq!(let_go(&received), mark);
+    }
+
+    /// A remembered "End it" whose warning is cancelled sends nothing.
+    #[gpui_kit::test]
+    fn cancelling_the_warning_of_a_remembered_end_sends_no_close(cx: &mut TestAppContext) {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-paired-remember-cancel-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let (workspace, mut cx, received) = busy_paired_session(cx, &scratch);
+        cx.update(|_, cx| cx.set_global(remote_close::Choice(RemoteTabClose::End)));
+        end_up_to_the_warning(&workspace, &mut cx);
+        cancel_the_warning(&workspace, &mut cx, &received);
+    }
+
     /// A paired machine (reached neither over SSH nor the tailnet), which
     /// answers `hello` as its pairing host does, and its session `far` in a
     /// workspace rooted in `root`.
@@ -4395,6 +4830,133 @@ mod tests {
         let sessions = vec![SessionInfo::named("far", "far")];
         cx.update(|_, cx| remote::serve_machine(saved, connection, hello, sessions, cx));
         (workspace, cx, at, received)
+    }
+
+    /// Start `close` on a server without undo, have it come back offering
+    /// undo while a dialog is open, and accept it: the session is not ended.
+    /// With `warning`, "Leave it running" is remembered and the dialog is
+    /// "Close anyway?"; without, it is the close question, answered there.
+    fn leave_then_reconnect(
+        cx: &mut TestAppContext,
+        name: &str,
+        warning: bool,
+        close: impl FnOnce(
+            &mut super::super::super::Workspace,
+            &mut gpui_kit::Window,
+            &mut gpui_kit::Context<super::super::super::Workspace>,
+        ),
+    ) {
+        // What the tab sends leaves on the connection's writer thread.
+        cx.executor().allow_parking();
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "gentle-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let root = scratch.0.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let (workspace, mut cx) = drawn_workspace(cx, Space::new("app".into(), root), 1280., 1.);
+        let (store, dir) = (scratch.0.join("settings.json"), scratch.0.join("remote"));
+        cx.update(|_, cx| remote::load(Some(store), Some(dir), false, cx));
+        let saved = SavedMachine::over_ssh(&SshAddress::parse("ssh://me@old").unwrap());
+        let fingerprint = saved.fingerprint.clone();
+        let at = SessionRef {
+            machine: saved.fingerprint.clone(),
+            machine_name: saved.name.clone(),
+            session: "far".into(),
+            title: "far".into(),
+        };
+        let (connection, _before) = recorded();
+        let sessions = vec![SessionInfo::named("far", "far")];
+        let hello = pi_rpc::remote::plain::hello();
+        cx.update(|_, cx| remote::serve_machine(saved, connection, &hello, sessions, cx));
+        cx.update(|window, cx| {
+            if warning {
+                cx.set_global(remote_close::Choice(RemoteTabClose::Leave));
+            }
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                let pane = ws.focused_pane().unwrap();
+                if warning {
+                    ws.panes.get_mut(&pane).unwrap().item.unsaved =
+                        Some(std::rc::Rc::new(|_| true));
+                }
+                close(ws, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+
+        let (connection, received) = recorded();
+        let hello = serde_json::json!({"type": "hello", "version": 1, "closeUndo": true});
+        cx.update(|_, cx| remote::reconnect(&fingerprint, Some(connection), &hello, cx));
+        cx.run_until_parked();
+        if warning {
+            cx.simulate_keystrokes("enter");
+        } else {
+            let leave = cx.debug_bounds("remote-close-leave").unwrap().center();
+            cx.simulate_click(leave, gpui_kit::Modifiers::none());
+        }
+        cx.run_until_parked();
+
+        assert!(
+            cx.update(|_, cx| {
+                let ws = workspace.read(cx);
+                ws.remote_session_pane(&fingerprint, "far", cx).is_none()
+            }),
+            "the dialog was accepted"
+        );
+        // Nothing lets go of the session before the mark: it was not ended.
+        let mark = mark(&fingerprint, &mut cx);
+        assert_eq!(let_go(&received), mark);
+    }
+
+    #[gpui_kit::test]
+    fn leaving_a_tab_survives_a_reconnect_during_the_warning(cx: &mut TestAppContext) {
+        leave_then_reconnect(cx, "leave-tab", true, |ws, window, cx| {
+            let index = ws.spaces[0].active;
+            ws.close_tab(index, window, cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn leaving_a_pane_survives_a_reconnect_during_the_warning(cx: &mut TestAppContext) {
+        leave_then_reconnect(cx, "leave-pane", true, |ws, window, cx| {
+            let pane = ws.focused_pane().unwrap();
+            ws.close_pane(pane, window, cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn leaving_a_selection_survives_a_reconnect_during_the_warning(cx: &mut TestAppContext) {
+        leave_then_reconnect(cx, "leave-selection", true, |ws, window, cx| {
+            let id = ws.spaces[0].tabs[0].id;
+            assert!(ws.close_remote_selection(0, &[id], &[], window, cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn leaving_a_tab_survives_a_reconnect_during_the_question(cx: &mut TestAppContext) {
+        leave_then_reconnect(cx, "asked-tab", false, |ws, window, cx| {
+            let index = ws.spaces[0].active;
+            ws.close_tab(index, window, cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn leaving_a_pane_survives_a_reconnect_during_the_question(cx: &mut TestAppContext) {
+        leave_then_reconnect(cx, "asked-pane", false, |ws, window, cx| {
+            let pane = ws.focused_pane().unwrap();
+            ws.close_pane(pane, window, cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn leaving_a_selection_survives_a_reconnect_during_the_question(cx: &mut TestAppContext) {
+        leave_then_reconnect(cx, "asked-selection", false, |ws, window, cx| {
+            let id = ws.spaces[0].tabs[0].id;
+            assert!(ws.close_remote_selection(0, &[id], &[], window, cx));
+        });
     }
 
     /// A paired machine's tab asks before closing: nothing is sent today, so

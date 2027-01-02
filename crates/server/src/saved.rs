@@ -11,6 +11,8 @@ use anyhow::{Context as _, Result};
 use pi_rpc::remote::relay::{self, Agent, Launch};
 use serde_json::{Value, json};
 
+use crate::host::Continues;
+
 /// What the user allows in a session, whatever runs it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Permissions {
@@ -47,8 +49,9 @@ pub struct Saved {
     /// something was said there.
     pub profile: Option<String>,
     /// It was at work, or had work a stop cut and no run since: brought back,
-    /// it says so. Nothing runs again by itself.
+    /// it says so. Nothing runs again by itself, unless its owner let it.
     pub interrupted: bool,
+    pub continues: Continues,
 }
 
 impl Saved {
@@ -84,6 +87,7 @@ impl Saved {
         if self.interrupted {
             value["interrupted"] = json!(true);
         }
+        self.continues.to_json(&mut value);
         value
     }
 
@@ -119,6 +123,7 @@ impl Saved {
             },
             profile: text("profile"),
             interrupted: value["interrupted"] == true,
+            continues: Continues::from_json(value),
         })
     }
 }
@@ -241,6 +246,11 @@ mod tests {
                 },
                 profile: Some("work".into()),
                 interrupted: true,
+                continues: Continues {
+                    cut: true,
+                    unanswered: true,
+                    told: vec![1_700_000_000_000],
+                },
             },
             Saved {
                 id: "b2".into(),
@@ -255,6 +265,7 @@ mod tests {
                 permissions: Permissions::default(),
                 profile: None,
                 interrupted: false,
+                continues: Continues::default(),
             },
         ];
         write(&path, &list).unwrap();

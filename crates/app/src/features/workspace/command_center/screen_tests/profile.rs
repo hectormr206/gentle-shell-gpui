@@ -168,7 +168,7 @@ fn a_session_there_shows_its_machines_profiles(cx: &mut TestAppContext) {
     home.opens_picker(FAR, &mut played, &shell);
     let rows = nodes("profile-switch-row", &mut home.cx);
     assert_eq!(rows.len(), 3);
-    home.says("on box");
+    home.says("box · app");
     home.keys("down enter");
     home.plays(FAR, (&mut played, &shell), |played, _| {
         applies(played).len() == 1

@@ -8389,6 +8389,8 @@ function boot() {
     // A notification tapped while the app is open opens its session here.
     navigator.serviceWorker.addEventListener('message', (event) => {
       if (typeof event.data?.open === 'string') location.href = event.data.open;
+      // The worker asks which screen shows, to not notify of a session being read.
+      if (event.data?.where) event.ports[0]?.postMessage(location.href);
     });
   }
 }

@@ -11,6 +11,7 @@ pub(in crate::features) mod profile_switch;
 mod remote_files;
 pub(in crate::features) mod remote_profiles;
 mod remote_resume;
+mod rename;
 mod sleep;
 mod todo_panel_layout;
 pub(in crate::features) mod voice;

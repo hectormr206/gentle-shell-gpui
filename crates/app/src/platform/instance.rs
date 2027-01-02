@@ -271,17 +271,19 @@ fn browser_at(
 ) -> Result<serde_json::Value, String> {
     let record = read_record(path)?;
     let addr = SocketAddr::from(([127, 0, 0, 1], record.port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400))
-        .map_err(|_| "the Gentle Shell app isn't running".to_string())?;
-    let _ = stream.set_read_timeout(Some(timeout));
     let message = Message {
         token: record.token,
         browser: Some(op.clone()),
         agent: Some(cursor_agent()),
         ..Message::default()
     };
+    // Before connecting: the app waits 2 s for it, and an upload's content
+    // can take longer on a busy machine.
     let mut line = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
     line.push(b'\n');
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400))
+        .map_err(|_| "the Gentle Shell app isn't running".to_string())?;
+    let _ = stream.set_read_timeout(Some(timeout));
     stream.write_all(&line).map_err(|e| e.to_string())?;
     let mut reply = String::new();
     BufReader::new(stream)

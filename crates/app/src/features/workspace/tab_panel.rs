@@ -3,10 +3,12 @@
 //! persisted workspaces; no second tab model is created. The sidebar itself
 //! is drawn in `sidebars/`.
 
+use super::session_menu::{Entry, SessionRow, SessionRowAction};
+use super::sidebars::MachineTarget;
 use super::*;
 use crate::shared::language;
 
-fn platform_select_modifier(event: &ClickEvent, cx: &App) -> bool {
+pub(super) fn platform_select_modifier(event: &ClickEvent, cx: &App) -> bool {
     event.modifiers().secondary(cx)
 }
 
@@ -180,7 +182,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn toggle_tab_pin(&mut self, space: usize, id: usize, cx: &mut Context<Self>) {
+    pub(super) fn toggle_tab_pin(&mut self, space: usize, id: usize, cx: &mut Context<Self>) {
         self.with_reordered_tabs(space, |tabs| toggle_pin(tabs, id), cx);
     }
 
@@ -202,6 +204,49 @@ impl Workspace {
         if let Some(to) = self.drawn_tab_neighbour(space, index, direction, cx) {
             self.move_tab_drawn(space, id, to, cx);
         }
+    }
+
+    /// Rename from the tab menu, on any agent tab: one of another workspace
+    /// shows that workspace first, and one not built yet is built, so the
+    /// field has a live session to rename.
+    pub(super) fn rename_tab_from_menu(
+        &mut self,
+        space: usize,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .spaces
+            .get(space)
+            .and_then(|s| s.tabs.iter().position(|tab| tab.id == id))
+        else {
+            return;
+        };
+        let built = self.spaces[space].tabs[index].is_built();
+        if space == self.current && built {
+            self.start_tab_rename(index, window, cx);
+            return;
+        }
+        if space == self.current {
+            self.activate(index, window, cx);
+        } else {
+            // Make it the target's active tab first, so it is the one built.
+            self.spaces[space].active = index;
+            self.switch_workspace(space, window, cx);
+        }
+        // After whatever focus opening it settles on, so the field keeps it.
+        cx.defer_in(window, move |this, window, cx| {
+            if this.current != space {
+                return;
+            }
+            if let Some(index) = this
+                .space()
+                .and_then(|s| s.tabs.iter().position(|tab| tab.id == id))
+            {
+                this.start_tab_rename(index, window, cx);
+            }
+        });
     }
 
     /// One of the sidebar footer's two new-tab tiles: a `surface` button the
@@ -247,27 +292,25 @@ impl Workspace {
         tab: TabMenu,
         cx: &App,
     ) -> PopupMenu {
-        let TabMenu {
-            space,
-            id,
-            can_rename,
-            pinned,
-            can_up,
-            can_down,
-            compact,
-            on_server,
-        } = tab;
-        let (pin, rename, up, down, leave, close) = (
-            weak.clone(),
-            weak.clone(),
-            weak.clone(),
-            weak.clone(),
-            weak.clone(),
-            weak,
-        );
-        let mut menu = menu
-            .item(
-                PopupMenuItem::new(if pinned {
+        Self::session_row_menu(menu, weak, SessionRow::Tab(tab), cx)
+    }
+
+    /// The menu of a session's row, whatever its kind: the lines
+    /// [`SessionRow::entries`] keeps of the one action list.
+    pub(super) fn session_row_menu(
+        menu: PopupMenu,
+        weak: WeakEntity<Self>,
+        row: SessionRow,
+        cx: &App,
+    ) -> PopupMenu {
+        use SessionRowAction as A;
+        let pinned = matches!(&row, SessionRow::Tab(tab) if tab.pinned);
+        row.entries().into_iter().fold(menu, |menu, entry| {
+            let Entry::Item(action, enabled) = entry else {
+                return menu.separator();
+            };
+            let item = match action {
+                A::Pin => PopupMenuItem::new(if pinned {
                     language::text(cx, "workspace.tabs.unpin")
                 } else {
                     language::text(cx, "workspace.tabs.pin")
@@ -276,69 +319,28 @@ impl Workspace {
                     IconName::PinOff
                 } else {
                     IconName::Pin
-                }))
-                .on_click(move |_, _, cx| {
-                    let _ = pin.update(cx, |this, cx| this.toggle_tab_pin(space, id, cx));
-                }),
-            )
-            .item(
-                PopupMenuItem::new(language::text(cx, "workspace.menu.rename"))
-                    .icon(Icon::new(IconName::Pencil))
-                    // Renaming needs a live session, which an unbuilt tab
-                    // doesn't have (and building it just to rename isn't worth it).
-                    .disabled(!can_rename)
-                    .on_click(move |_, window, cx| {
-                        let _ = rename.update(cx, |this, cx| {
-                            if let Some(i) = this
-                                .space()
-                                .and_then(|s| s.tabs.iter().position(|t| t.id == id))
-                            {
-                                this.start_tab_rename(i, window, cx);
-                            }
-                        });
-                    }),
-            );
-        if !compact {
-            menu = menu
-                .separator()
-                .item(
-                    PopupMenuItem::new(language::text(cx, "workspace.tabs.move_up"))
-                        .icon(Icon::new(IconName::ArrowUp))
-                        .disabled(!can_up)
-                        .on_click(move |_, _, cx| {
-                            let _ = up.update(cx, |this, cx| this.move_tab_by(space, id, -1, cx));
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new(language::text(cx, "workspace.tabs.move_down"))
-                        .icon(Icon::new(IconName::ArrowDown))
-                        .disabled(!can_down)
-                        .on_click(move |_, _, cx| {
-                            let _ = down.update(cx, |this, cx| this.move_tab_by(space, id, 1, cx));
-                        }),
-                );
-        }
-        menu = menu.separator();
-        if on_server {
-            menu = menu.item(
-                PopupMenuItem::new(language::text(cx, "workspace.tabs.leave_running"))
-                    .icon(Icon::new(IconName::Unlink))
-                    .on_click(move |_, window, cx| {
-                        let _ = leave.update(cx, |this, cx| {
-                            this.leave_tab_running(space, id, window, cx);
-                        });
-                    }),
-            );
-        }
-        menu.item(
-            PopupMenuItem::new(language::text(cx, "workspace.tabs.close"))
-                .icon(Icon::new(IconName::X))
-                .on_click(move |_, window, cx| {
-                    let _ = close.update(cx, |this, cx| {
-                        this.close_tab_by_id(id, window, cx);
-                    });
-                }),
-        )
+                })),
+                A::Rename => PopupMenuItem::new(language::text(cx, "workspace.menu.rename"))
+                    .icon(Icon::new(IconName::Pencil)),
+                A::MoveUp => PopupMenuItem::new(language::text(cx, "workspace.tabs.move_up"))
+                    .icon(Icon::new(IconName::ArrowUp)),
+                A::MoveDown => PopupMenuItem::new(language::text(cx, "workspace.tabs.move_down"))
+                    .icon(Icon::new(IconName::ArrowDown)),
+                A::LeaveRunning => {
+                    PopupMenuItem::new(language::text(cx, "workspace.tabs.leave_running"))
+                        .icon(Icon::new(IconName::Unlink))
+                }
+                // With no tab to close, it ends what the row shows.
+                A::Close => PopupMenuItem::new(language::text(cx, row.close_text()))
+                    .icon(Icon::new(IconName::X)),
+            };
+            let (weak, row) = (weak.clone(), row.clone());
+            menu.item(item.disabled(!enabled).on_click(move |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.run_session_action(&row, action, window, cx)
+                });
+            }))
+        })
     }
 
     /// Right-click on empty space of the tab area: create a workspace or
@@ -367,10 +369,39 @@ impl Workspace {
     // ── Tab multi-selection ───────────────────────────────────────────────
 
     pub(super) fn is_tab_selected(&self, space: usize, id: usize) -> bool {
+        self.tab_selection.as_ref().is_some_and(|s| {
+            s.selected.contains(&id) && (s.space == space || self.is_machine_row(id))
+        })
+    }
+
+    /// Every selected row's id.
+    pub(super) fn selected_ids(&self) -> Vec<usize> {
+        self.tab_selection
+            .as_ref()
+            .map(|s| s.selected.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// The selection of `space` and where a range starts.
+    pub(super) fn selection_in(&self, space: usize) -> (Vec<usize>, Option<usize>) {
         self.tab_selection
             .as_ref()
             .filter(|s| s.space == space)
-            .is_some_and(|s| s.selected.contains(&id))
+            .map(|s| {
+                (
+                    s.selected.iter().copied().collect::<Vec<_>>(),
+                    Some(s.anchor),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn set_selection(&mut self, space: usize, anchor: usize, selected: Vec<usize>) {
+        self.tab_selection = Some(TabSelection {
+            space,
+            anchor,
+            selected: selected.into_iter().collect(),
+        });
     }
 
     pub(super) fn selected_tab_ids(&self, space: usize) -> Vec<usize> {
@@ -395,7 +426,8 @@ impl Workspace {
             return;
         };
         let pruned = self.spaces.get(sel.space).and_then(|space| {
-            let existing: Vec<usize> = space.tabs.iter().map(|t| t.id).collect();
+            let mut existing: Vec<usize> = space.tabs.iter().map(|t| t.id).collect();
+            existing.extend(self.machine_row_ids());
             let active = space.tabs.get(space.active).map(|t| t.id);
             pruned_selection(sel, &existing, active)
         });
@@ -442,21 +474,13 @@ impl Workspace {
         let Some(tab_id) = self.space().and_then(|s| s.tabs.get(index)).map(|t| t.id) else {
             return;
         };
-        let tabs: Vec<usize> = match visible {
+        let mut tabs: Vec<usize> = match visible {
             Some(visible) => visible.to_vec(),
             None => self.spaces[space].tabs.iter().map(|t| t.id).collect(),
         };
-        let (selected, anchor) = self
-            .tab_selection
-            .as_ref()
-            .filter(|s| s.space == space)
-            .map(|s| {
-                (
-                    s.selected.iter().copied().collect::<Vec<_>>(),
-                    Some(s.anchor),
-                )
-            })
-            .unwrap_or_default();
+        // A range runs on into the rows under the machines.
+        tabs.extend(self.machine_row_ids());
+        let (selected, anchor) = self.selection_in(space);
         let update =
             gentle_core::workspaces::select_tab(&tabs, &selected, anchor, tab_id, platform, shift);
         // An ordinary click empties the selection but keeps the clicked tab as
@@ -494,6 +518,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Another machine's agents are asked about, or left, as remembered.
+        if self.close_remote_selection(space, &ids, &[], window, cx) {
+            return;
+        }
         let Some(space_ref) = self.spaces.get(space) else {
             return;
         };
@@ -664,7 +692,13 @@ impl Workspace {
             ids,
             any_unpinned,
             count,
+            rows,
         } = selection;
+        // A shell open nowhere is attached later, so it can't be pinned yet.
+        let can_pin = !rows
+            .iter()
+            .any(|row| matches!(row, MachineTarget::Shell { pane: None, .. }));
+        let (pin_rows, close_rows) = (rows.clone(), rows);
         let pin_ids = ids.clone();
         let close_ids = ids;
         let pin = weak.clone();
@@ -685,9 +719,11 @@ impl Workspace {
                 } else {
                     IconName::PinOff
                 }))
-                .on_click(move |_, _, cx| {
+                .disabled(!can_pin)
+                .on_click(move |_, window, cx| {
                     let _ = pin.update(cx, |this, cx| {
-                        this.toggle_selected_tab_pins(space, pin_ids.clone(), cx)
+                        let ids = pin_ids.clone();
+                        this.pin_selection(space, ids, &pin_rows, any_unpinned, window, cx)
                     });
                 }),
         )
@@ -701,7 +737,11 @@ impl Workspace {
             .icon(Icon::new(IconName::X))
             .on_click(move |_, window, cx| {
                 let _ = close.update(cx, |this, cx| {
-                    this.close_selected_tabs(space, close_ids.clone(), window, cx)
+                    if close_rows.is_empty() {
+                        this.close_selected_tabs(space, close_ids.clone(), window, cx)
+                    } else {
+                        this.close_remote_selection(space, &close_ids, &close_rows, window, cx);
+                    }
                 });
             }),
         )
@@ -714,6 +754,8 @@ pub(super) struct MultiTabMenu {
     pub ids: Vec<usize>,
     pub any_unpinned: bool,
     pub count: usize,
+    /// Selected rows under a machine with no tab of their own.
+    pub rows: Vec<MachineTarget>,
 }
 
 /// The tab a [`Workspace::tab_actions_menu`] acts on, and which moves it allows.
@@ -722,8 +764,8 @@ pub(super) struct TabMenu {
     /// The workspace the tab belongs to (not always the shown one).
     pub space: usize,
     pub id: usize,
-    /// Rename needs a live agent session: the tab is built, an agent, and in
-    /// the shown workspace.
+    /// An agent tab, in any workspace, built or not: renaming shows and
+    /// builds it first, since the name lives in its session.
     pub can_rename: bool,
     pub pinned: bool,
     pub can_up: bool,
@@ -2054,6 +2096,265 @@ pub(super) mod tests {
                 ws.panes[&pane].item.focus.is_focused(window),
                 "covered: back to the pane"
             );
+        });
+    }
+
+    /// Rename from the tab menu of an agent tab: what is typed and confirmed
+    /// with Enter is its title at once, even while its agent isn't up yet
+    /// (the name waits for it), and the agent tabs keep Rename.
+    #[gpui::test]
+    fn renaming_an_agent_tab_from_its_menu_shows_the_typed_name(cx: &mut TestAppContext) {
+        use super::super::view::tests::workspace_window;
+        use crate::features::session::SessionView;
+
+        let (workspace, mut cx) = workspace_window(cx);
+        let tab = cx.update(|window, cx| {
+            // Shown agents start nothing real.
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            workspace.update(cx, |ws, cx| {
+                ws.spaces[0].sidebar_expanded = true;
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                for _ in 0..2 {
+                    let cwd = std::env::temp_dir();
+                    let session =
+                        cx.new(|cx| SessionView::new(cwd.clone(), None, window, cx, false));
+                    let pane = ws.agent_pane(session, cwd, None, window, cx);
+                    ws.push_pane_tab(pane, window, cx);
+                }
+                ws.spaces[0].tabs[1].id
+            })
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.rename_tab_from_menu(0, tab, window, cx))
+        });
+        draw(&mut cx);
+        cx.simulate_input("Plan del sprint");
+        cx.simulate_keystrokes("enter");
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(ws.renaming.is_none(), "Enter closes the field");
+            let rows = ws.sidebar_tabs(0, cx);
+            let renamed = rows.iter().find(|row| row.id == tab).unwrap();
+            assert_eq!(renamed.title.as_ref(), "Plan del sprint");
+            assert!(rows.iter().all(|row| row.kind == PaneKind::Agent));
+        });
+    }
+
+    /// Workspace A with tab 11 shown, B with tab 21: agent tabs restored and
+    /// not built yet, vertical tabs, both groups open; agents start nothing.
+    fn restored_agents(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, gpui_kit::VisualTestContext) {
+        use super::super::view::tests::workspace_window;
+        use crate::features::workspaces::{SavedPane, SavedTab};
+        use crate::shared::pane::PaneTree;
+
+        let agent = |id| Tab {
+            id,
+            pinned: false,
+            state: TabState::Unbuilt(SavedTab {
+                stamps: Default::default(),
+                layout: PaneTree::Leaf(SavedPane {
+                    agent: None,
+                    kind: PaneKind::Agent,
+                    cwd: std::env::temp_dir(),
+                    path: None,
+                    session: None,
+                    title: None,
+                    served: None,
+                }),
+                pinned: false,
+                focused: 0,
+            }),
+        };
+        let (workspace, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            workspace.update(cx, |ws, cx| {
+                for (space, id) in [(0, 11), (1, 21)] {
+                    ws.spaces[space].sidebar_expanded = true;
+                    ws.spaces[space].tabs = vec![agent(id)];
+                }
+                ws.next_id = 100;
+                ws.set_tab_layout(TabLayout::Vertical, cx);
+                ws.activate(0, window, cx);
+            });
+        });
+        draw(&mut cx);
+        (workspace, cx)
+    }
+
+    /// Types a name into the field Rename opened and confirms it with Enter;
+    /// it must be on screen to get the keys.
+    fn type_new_name(name: &str, cx: &mut gpui_kit::VisualTestContext) {
+        draw(cx);
+        cx.simulate_input(name);
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+    }
+
+    /// Rename from the menu of an agent tab of another workspace, not loaded
+    /// yet: that workspace is shown, the tab is built, and the typed name is
+    /// its title.
+    #[gpui::test]
+    fn renaming_an_unloaded_tab_of_another_workspace_shows_and_builds_it(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = restored_agents(cx);
+        workspace.read_with(&cx, |ws, _| assert!(!ws.spaces[1].tabs[0].is_built()));
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.rename_tab_from_menu(1, 21, window, cx))
+        });
+        type_new_name("Plan del sprint", &mut cx);
+        workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.current, 1, "its workspace is shown");
+            assert!(ws.spaces[1].tabs[0].is_built(), "the tab is loaded");
+            assert!(ws.renaming.is_none(), "Enter closes the field");
+            let rows = ws.sidebar_tabs(1, cx);
+            assert_eq!(rows[0].title.as_ref(), "Plan del sprint");
+        });
+    }
+
+    /// The icon rail has no room for a title: Rename (from the menu, here
+    /// on an unloaded tab of another workspace) floats its field beside the
+    /// tile, where it takes the name.
+    #[gpui::test]
+    fn renaming_from_the_icon_rail_shows_the_field_beside_the_tile(cx: &mut TestAppContext) {
+        rename_from_the_icon_rail_at(100, cx);
+    }
+
+    /// At 150 % interface size the field still starts in the middle of the
+    /// (larger) gap before the agent panel.
+    #[gpui::test]
+    fn renaming_from_the_icon_rail_at_150_percent_keeps_the_field_in_the_gap(
+        cx: &mut TestAppContext,
+    ) {
+        rename_from_the_icon_rail_at(150, cx);
+    }
+
+    /// Rename from the menu of the rail's tile for tab 21, at interface size
+    /// `percent`: the field floats in the middle of the gap before the agent
+    /// panel and takes the name.
+    fn rename_from_the_icon_rail_at(percent: u16, cx: &mut TestAppContext) {
+        let (workspace, mut cx) = restored_agents(cx);
+        cx.update(|_, cx| {
+            // What Settings' interface size does, without saving it: the
+            // window root makes the font size its rem size.
+            cx.global_mut::<crate::shared::themes::Themes>()
+                .interface_size = percent;
+            crate::shared::ui::apply_theme(cx);
+            cx.refresh_windows();
+            workspace.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx))
+        });
+        draw(&mut cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.rename_tab_from_menu(1, 21, window, cx))
+        });
+        draw(&mut cx);
+        let field = cx
+            .debug_bounds("compact-tab-rename")
+            .expect("the field is on screen");
+        let panel = cx
+            .debug_bounds("sidebar-adjacent-body")
+            .expect("the agent panel is on screen");
+        let rem = cx.update(|window, _| window.rem_size());
+        assert_eq!(rem, px(16. * f32::from(percent) / 100.), "interface size");
+        let half_gap = gpui_kit::rems(super::super::responsive::ROW_GAP / 2. / 16.).to_pixels(rem);
+        assert_eq!(
+            field.left(),
+            panel.left() - half_gap,
+            "the field starts in the middle of the gap before the agent panel"
+        );
+        type_new_name("Plan del sprint", &mut cx);
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(ws.renaming.is_none(), "Enter closes the field");
+            let rows = ws.sidebar_tabs(1, cx);
+            assert_eq!(rows[0].title.as_ref(), "Plan del sprint");
+        });
+    }
+
+    /// A split tab has a rail tile per pane: the field being renamed
+    /// floats beside the tile of the pane it renames, and still takes the
+    /// name when the rail appears after Rename opened it.
+    #[gpui::test]
+    fn renaming_a_split_tab_keeps_its_field_in_the_icon_rail(cx: &mut TestAppContext) {
+        use crate::shared::pane::SplitAxis;
+
+        let (workspace, mut cx) = restored_agents(cx);
+        let renamed = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let agent = Some((PaneKind::Agent, std::env::temp_dir()));
+                ws.split(SplitAxis::Horizontal, agent, false, window, cx);
+                ws.rename_tab_from_menu(0, 11, window, cx);
+                ws.focused_pane().unwrap()
+            })
+        });
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert_eq!(ws.spaces[0].tabs[0].state.leaves().len(), 2, "split");
+            assert_eq!(ws.renaming.as_ref().map(|r| r.pane), Some(renamed));
+        });
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx)));
+        draw(&mut cx);
+        let field = cx
+            .debug_bounds("compact-tab-rename")
+            .expect("the field is on screen");
+        let tile = cx
+            .debug_bounds("compact-pane-11-1")
+            .expect("the renamed pane's tile is on screen");
+        assert!(
+            field.top() < tile.bottom() && field.bottom() > tile.top(),
+            "the field floats beside the renamed pane's tile"
+        );
+        type_new_name("Plan del sprint", &mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert!(ws.renaming.is_none(), "Enter closes the field");
+            assert_eq!(ws.pane_title(renamed).as_ref(), "Plan del sprint");
+        });
+    }
+
+    /// A double click on an agent tab's rail tile opens its rename field
+    /// beside the tile, and what is typed and confirmed is its title.
+    #[gpui::test]
+    fn double_clicking_a_rail_tile_renames_its_tab(cx: &mut TestAppContext) {
+        use gpui_kit::{MouseDownEvent, MouseUpEvent};
+
+        let (workspace, mut cx) = restored_agents(cx);
+        cx.update(|_, cx| workspace.update(cx, |ws, cx| ws.set_sidebar_compact(true, cx)));
+        draw(&mut cx);
+        assert!(cx.debug_bounds("compact-tab-rename").is_none());
+        let position = cx
+            .debug_bounds("sidebar-tab-0-0")
+            .expect("the tab's tile is in the rail")
+            .center();
+        for click_count in [1, 2] {
+            cx.simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::none(),
+                click_count,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::none(),
+                click_count,
+            });
+        }
+        draw(&mut cx);
+        assert!(
+            cx.debug_bounds("compact-tab-rename").is_some(),
+            "the field floats beside the tile"
+        );
+        type_new_name("Plan del sprint", &mut cx);
+        workspace.read_with(&cx, |ws, cx| {
+            assert!(ws.renaming.is_none(), "Enter closes the field");
+            let rows = ws.sidebar_tabs(0, cx);
+            assert_eq!(rows[0].title.as_ref(), "Plan del sprint");
         });
     }
 }

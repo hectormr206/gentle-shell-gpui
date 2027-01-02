@@ -342,6 +342,14 @@ pub struct SessionView {
     /// of its session id and them (`rpc::conversation_key`). `None` until the
     /// attachment's first one.
     remote_shown: Option<(usize, u64)>,
+    /// The same snapshot's start, as [`Self::remote_shown`] hashes it but
+    /// counting its first message even when it is the last: only to tell
+    /// another conversation in a state without a session id, never whether
+    /// the view continues.
+    remote_start: Option<(usize, u64)>,
+    /// The attachment whose snapshot the tab applied last: while it is
+    /// still the server session's live one, the tab is attached again.
+    snapshot_attachment: Option<u64>,
     composer: Entity<TextareaState>,
     /// The composer has the keyboard: its border takes the accent.
     composer_focused: bool,
@@ -427,6 +435,12 @@ pub struct SessionView {
     /// Where each skill comes from, by command name (`skill:…`).
     skill_sources: HashMap<String, SkillSource>,
     session_name: Option<String>,
+    /// A name given here that its agent hasn't answered yet: shown over
+    /// `session_name`, and sent once the agent is up ([`Self::rename`]).
+    pending_name: gentle_core::session_name::PendingName,
+    /// Who waits for the agent's answer to the latest name given
+    /// ([`Self::rename_answered`]); taken when that name is sent.
+    name_answer: Option<async_channel::Sender<Result<(), String>>>,
     session_file: Option<PathBuf>,
     fork_pending: bool,
     /// The saved conversation the tab was opened for, until its Shell goes
@@ -438,6 +452,9 @@ pub struct SessionView {
     /// Which conversation the tab shows; a restart or resume on the same one
     /// keeps it.
     identity: identity::Identity,
+    /// A switch a restart cut off and asks the new backend for again, by the
+    /// id it had: a name given for it goes to the new request's.
+    switch_reasked: Option<u64>,
     title: Option<String>,
     /// The title the tab had when the window last saved it: shown from the
     /// first frame of a restored tab, so it doesn't step through the folder
@@ -652,6 +669,10 @@ impl SessionView {
                     cx.stop_propagation();
                 }
             }),
+            // A server's session: its list says when a turn ends.
+            cx.observe_global_in::<crate::features::remote::Remote>(window, |this, window, cx| {
+                this.follow_listed_activity(window, cx)
+            }),
             // An action isn't told which key ran it; this comes right after.
             cx.observe_keystrokes(|this, event, _, _| this.voice_key_pressed(event)),
             // Configuration › Agent UI changed: tell this tab's extension.
@@ -726,6 +747,8 @@ impl SessionView {
             keep_running: false,
             end_remote: false,
             remote_shown: None,
+            remote_start: None,
+            snapshot_attachment: None,
             composer,
             composer_focused: false,
             voice_provisional: Default::default(),
@@ -768,11 +791,14 @@ impl SessionView {
             skill_dirs: Vec::new(),
             skill_sources: HashMap::new(),
             session_name: None,
+            pending_name: Default::default(),
+            name_answer: None,
             session_file: None,
             fork_pending: false,
             awaited: None,
             opening: None,
             identity: Default::default(),
+            switch_reasked: None,
             title: None,
             restored_title: None,
             title_asked: None,
@@ -1083,20 +1109,54 @@ impl SessionView {
     /// machine's session, else [`Self::named_title`], else the folder.
     pub fn title(&self) -> String {
         if let Some(at) = &self.remote {
-            return format!("{} · {}", at.title, at.machine_name);
+            return format!("{} · {}", self.remote_name(&at.title), at.machine_name);
         }
         self.named_title()
             .unwrap_or_else(|| ui::split_path(&self.cwd).1)
     }
 
-    /// What the conversation is about, when something says so: the session's
-    /// name (`/name`, the one a model wrote from the first prompt, or the one
-    /// Gentle Shell gives it from the task the agent declared), the title an
-    /// extension set, the title a restored tab had, else the first prompt's
-    /// first line until one of those arrives.
+    /// Another machine's session's name: the one given here or by its agent,
+    /// else `listed`, what its machine lists it as.
+    fn remote_name<'a>(&'a self, listed: &'a str) -> &'a str {
+        self.chosen_name()
+            .or(self.session_name.as_deref())
+            .unwrap_or(listed)
+    }
+
+    /// A name given here that its agent hasn't answered yet.
+    /// While a switch is on its way the conversation before it is still on
+    /// screen, so a name waiting for that one shows too.
+    pub(crate) fn chosen_name(&self) -> Option<&str> {
+        self.pending_name
+            .shown(self.conversation())
+            .or_else(|| self.pending_name.shown(self.identity.shown()))
+    }
+
+    /// How many conversation switches its agent is yet to answer.
+    #[cfg(test)]
+    pub(crate) fn switches_pending(&self) -> usize {
+        self.identity.pending()
+    }
+
+    /// What the rename field starts with: the tab's title, without the
+    /// machine another machine's session is marked with.
+    pub(crate) fn rename_value(&self) -> String {
+        match &self.remote {
+            Some(at) => self.remote_name(&at.title).to_string(),
+            None => self.title(),
+        }
+    }
+
+    /// What the conversation is about, when something says so: a name given
+    /// here its agent hasn't answered yet, the session's name (`/name`, the
+    /// one a model wrote from the first prompt, or the one Gentle Shell gives
+    /// it from the task the agent declared), the title an extension set, the
+    /// title a restored tab had, else the first prompt's first line until one
+    /// of those arrives.
     pub fn named_title(&self) -> Option<String> {
-        self.session_name
-            .clone()
+        self.chosen_name()
+            .map(str::to_string)
+            .or_else(|| self.session_name.clone())
             .or_else(|| self.title.clone())
             .or_else(|| self.restored_title.clone())
             .or_else(|| {

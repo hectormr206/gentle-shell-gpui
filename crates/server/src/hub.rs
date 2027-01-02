@@ -141,8 +141,19 @@ struct Seen {
     sessions_known: bool,
     /// Its sessions as it last listed them, those closed with undo left out.
     sessions: Vec<SessionInfo>,
+    /// A number for each listed session's activity, new each time it changes
+    /// or the session is listed again after being gone ([`revision`]): lists
+    /// arrive one by one, the phone feed's signal may not.
+    generations: std::collections::HashMap<String, u64>,
     /// What its server says of each one for the Command center, by its id.
     center: HashMap<String, center::Listed>,
+}
+
+/// A number no earlier call returned, so a session that closes and comes
+/// back never repeats the one a notification was waiting on.
+fn revision() -> u64 {
+    static REVISION: AtomicU64 = AtomicU64::new(0);
+    REVISION.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 impl Seen {
@@ -153,6 +164,7 @@ impl Seen {
             os: None,
             sessions_known: false,
             sessions: Vec::new(),
+            generations: std::collections::HashMap::new(),
             center: HashMap::new(),
         }
     }
@@ -167,7 +179,28 @@ impl Seen {
 
     fn listed(&mut self, sessions: Vec<SessionInfo>) {
         self.sessions_known = true;
-        self.sessions = sessions.into_iter().filter(|s| !s.closed).collect();
+        let sessions: Vec<SessionInfo> = sessions.into_iter().filter(|s| !s.closed).collect();
+        let activity = |s: &SessionInfo| s.activity.unwrap_or(Activity::Idle);
+        let mut generations = std::collections::HashMap::new();
+        for session in &sessions {
+            let unchanged = self
+                .sessions
+                .iter()
+                .find(|old| old.id == session.id)
+                .is_some_and(|old| activity(old) == activity(session));
+            // The server's own number when it sends one: it saw every
+            // change. An older server's sessions are numbered here.
+            let number =
+                session
+                    .generation
+                    .unwrap_or_else(|| match self.generations.get(&session.id) {
+                        Some(number) if unchanged => *number,
+                        _ => revision(),
+                    });
+            generations.insert(session.id.clone(), number);
+        }
+        self.generations = generations;
+        self.sessions = sessions;
     }
 
     /// Whether it says what `other` does, but for when each session last did
@@ -231,6 +264,7 @@ impl Seen {
                     "cwd": session.cwd,
                     "state": state.as_str(),
                     "since": session.since,
+                    "generation": self.generations.get(&session.id).copied().unwrap_or(0),
                     "error": session.error,
                     "restored": session.restored,
                 });
@@ -1754,6 +1788,65 @@ mod tests {
         assert_eq!(named(Some("bee"), unasked), "bee");
         assert_eq!(named(None, || Some("gentleman".into())), "gentleman");
         assert_eq!(named(None, || None), "This machine");
+    }
+
+    #[test]
+    fn a_session_numbers_its_activity_changes_and_never_repeats_a_number() {
+        let generation = |seen: &Seen| {
+            seen.to_json("x", "x", false)["sessions"][0]["generation"]
+                .as_u64()
+                .unwrap()
+        };
+        let mut seen = Seen::new();
+        seen.connected(1, None);
+        seen.listed(vec![session("a", Activity::Working)]);
+        let first = generation(&seen);
+        // The list says it again, or only `since` moved: not a change.
+        seen.listed(vec![SessionInfo {
+            since: Some(900),
+            ..session("a", Activity::Working)
+        }]);
+        assert_eq!(generation(&seen), first);
+        seen.listed(vec![session("a", Activity::Idle)]);
+        let idle = generation(&seen);
+        assert!(idle > first);
+        seen.listed(vec![SessionInfo {
+            since: Some(9_000),
+            ..session("a", Activity::Idle)
+        }]);
+        assert_eq!(generation(&seen), idle);
+        // Closed with undo and brought back, or its machine forgotten and
+        // listed again: never a number it had before.
+        seen.listed(vec![SessionInfo {
+            closed: true,
+            ..session("a", Activity::Idle)
+        }]);
+        seen.listed(vec![session("a", Activity::Idle)]);
+        let back = generation(&seen);
+        assert!(back > idle);
+        let mut other = Seen::new();
+        other.listed(vec![session("a", Activity::Idle)]);
+        assert!(generation(&other) > back);
+    }
+
+    #[test]
+    fn a_servers_own_generation_is_the_one_handed_on() {
+        let mut seen = Seen::new();
+        seen.connected(1, None);
+        let listed = |activity, generation| SessionInfo {
+            generation: Some(generation),
+            ..session("a", activity)
+        };
+        seen.listed(vec![listed(Activity::Idle, 40)]);
+        assert_eq!(
+            seen.to_json("x", "x", false)["sessions"][0]["generation"],
+            40
+        );
+        seen.listed(vec![listed(Activity::Idle, 42)]);
+        assert_eq!(
+            seen.to_json("x", "x", false)["sessions"][0]["generation"],
+            42
+        );
     }
 
     #[test]

@@ -15,11 +15,11 @@ use serde_json::{Value, json};
 
 use super::WebSurface;
 
-const SCRIPT: &str = include_str!("automation.js");
+pub(super) const SCRIPT: &str = include_str!("automation.js");
 /// How often a running operation is asked for its answer.
 const POLL: Duration = Duration::from_millis(100);
 /// How long one script may take to answer at all.
-const EVAL: Duration = Duration::from_secs(5);
+pub(super) const EVAL: Duration = Duration::from_secs(5);
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -31,7 +31,26 @@ pub async fn run(
     agent: String,
     cx: &mut AsyncWindowContext,
 ) -> Value {
-    if let Err(answer) = running(&surface, cx).await {
+    // Before any wait: an upload is only for the agent that asked for it.
+    #[cfg(target_os = "linux")]
+    let drive = surface.read_with(cx, |s, _| s.drive());
+    // The page's start counts too: the command stops waiting for the answer,
+    // and no file may go in after that.
+    #[cfg(target_os = "linux")]
+    let upload_by = Instant::now() + Duration::from_secs_f64(op.timeout());
+    let upload = matches!(op, Op::Upload { .. });
+    // Checked while the page starts, so one that is over doesn't wait for it.
+    #[cfg(target_os = "linux")]
+    let may_start = |s: &WebSurface| match upload {
+        true => super::upload::still_driven(s, drive),
+        false => Ok(()),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let may_start = |_: &WebSurface| match upload {
+        true => Err(unsupported_upload()),
+        false => Ok(()),
+    };
+    if let Err(answer) = running(&surface, may_start, cx).await {
         return answer;
     }
     let deadline = Instant::now() + Duration::from_secs_f64(op.timeout());
@@ -75,7 +94,14 @@ pub async fn run(
             let target = target.map(|t| Target::parse(&t).to_json());
             let args = json!([action, target, text, dy]);
             let captured = surface.read_with(cx, |s, _| s.cursor_rect());
-            let answer = act(&surface, args, deadline, cx).await;
+            let blocked = surface.read_with(cx, |s, _| s.blocked_choosers());
+            let mut answer = act(&surface, args, deadline, cx).await;
+            if surface.read_with(cx, |s, _| s.blocked_choosers()) > blocked
+                && let Ok((done, _)) = &mut answer
+            {
+                done["ok"]["fileChooser"] = json!("blocked");
+                done["ok"]["hint"] = json!("use upload");
+            }
             if let Ok((_, Some(point))) = &answer
                 && let Some(rect) = captured
             {
@@ -102,6 +128,12 @@ pub async fn run(
             call(&surface, "wait", args, deadline, cx).await
         }
         Op::Pick { .. } => call(&surface, "pick", json!([]), deadline, cx).await,
+        #[cfg(target_os = "linux")]
+        Op::Upload { target, files, .. } => {
+            super::upload::upload(&surface, drive, target, files, upload_by, cx).await
+        }
+        #[cfg(not(target_os = "linux"))]
+        Op::Upload { .. } => Err(unsupported_upload()),
         Op::Screenshot { .. } => screenshot(&surface, cx).await,
         Op::Open { .. } | Op::Tabs | Op::Close { .. } | Op::Release { .. } => {
             Err(error("bad_op", "the window answers this one"))
@@ -121,12 +153,18 @@ fn action_hotspot(raw: &str, id: &str) -> Result<Option<[f64; 4]>, Value> {
         .filter(|&[x, y, width, height]| (0.0..width).contains(&x) && (0.0..height).contains(&y)))
 }
 
-fn next_id() -> String {
+pub(super) fn next_id() -> String {
     format!("g{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
+
+#[cfg(not(target_os = "linux"))]
+fn unsupported_upload() -> Value {
+    error("unsupported", "upload works only on Linux for now")
+}
+
 /// A page an agent just opened: wait until it loaded; its state.
 pub async fn opened(surface: Entity<WebSurface>, cx: &mut AsyncWindowContext) -> Value {
-    if let Err(answer) = running(&surface, cx).await {
+    if let Err(answer) = running(&surface, |_| Ok(()), cx).await {
         return answer;
     }
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -140,10 +178,16 @@ fn needs_target(action: Action) -> bool {
     !matches!(action, Action::Type | Action::Press | Action::Scroll)
 }
 
-/// Wait for the page's native view (a page just opened or out of sight).
-async fn running(surface: &Entity<WebSurface>, cx: &mut AsyncWindowContext) -> Result<(), Value> {
+/// Wait for the page's native view (a page just opened or out of sight), as
+/// long as `may_start` has no answer to give instead.
+async fn running(
+    surface: &Entity<WebSurface>,
+    may_start: impl Fn(&WebSurface) -> Result<(), Value>,
+    cx: &mut AsyncWindowContext,
+) -> Result<(), Value> {
     let until = Instant::now() + Duration::from_secs(20);
     loop {
+        surface.read_with(cx, |s, _| may_start(s))?;
         let state = surface.update_in(cx, |s, window, cx| {
             s.ensure_running(window, cx);
             (s.is_running(), s.failure().map(str::to_string))
@@ -161,7 +205,7 @@ async fn running(surface: &Entity<WebSurface>, cx: &mut AsyncWindowContext) -> R
 }
 
 /// Run `script` in the page; its value, as JSON text.
-async fn evaluate(
+pub(super) async fn evaluate(
     surface: &Entity<WebSurface>,
     script: &str,
     cx: &mut AsyncWindowContext,
@@ -185,7 +229,7 @@ async fn evaluate(
 }
 
 /// The page script's string answer: the JSON value is a string.
-fn as_text(raw: &str) -> String {
+pub(super) fn as_text(raw: &str) -> String {
     serde_json::from_str::<Value>(raw)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
@@ -246,7 +290,7 @@ async fn answer(
 
 /// Start `script` (operation `id`) and wait for its answer; the page
 /// leaving meanwhile is an error.
-async fn started(
+pub(super) async fn started(
     surface: &Entity<WebSurface>,
     id: &str,
     script: &str,
@@ -259,7 +303,7 @@ async fn started(
         .ok_or_else(|| error("navigated", "the page navigated away before answering"))
 }
 
-async fn call(
+pub(super) async fn call(
     surface: &Entity<WebSurface>,
     name: &str,
     args: Value,

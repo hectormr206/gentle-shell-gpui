@@ -7,9 +7,12 @@
 //! Wayland pages open outside the app (`external::window_on_wayland`).
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, hash_map::Entry};
 use std::ffi::c_ulong;
+use std::path::{Path, PathBuf};
 
-use gentle_core::browser::Profile;
+use gentle_core::browser::{ChooserGate, Profile};
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use x11rb::connection::Connection as _;
@@ -45,6 +48,49 @@ thread_local! {
     /// The window that last had the keyboard and whether it was the app's: the
     /// keyboard rarely moves between pump ticks.
     static LAST_FOCUS: Cell<Option<(XWindow, bool)>> = const { Cell::new(None) };
+    /// Each profile's WebKit context, from its first page until the app quits:
+    /// a context holds its own cookies, so the cards of a profile share one,
+    /// and a sign-in outlives the card it was made in.
+    static CONTEXTS: RefCell<HashMap<Profile, wry::WebContext>> = RefCell::new(HashMap::new());
+}
+
+/// Where a profile keeps its website data; nothing for Private. Shared uses
+/// the app's own folder: WebKitGTK's default, where its storage already was.
+fn website_data(app: Option<PathBuf>, profile: &Profile) -> Option<PathBuf> {
+    match profile {
+        Profile::Private => None,
+        Profile::Shared => app,
+        _ => super::profile_dir(profile),
+    }
+}
+
+/// The folder a profile's context opens with. Without one wry takes WebKit's
+/// default store, which is Shared's: so Shared can go on without saving
+/// sign-ins, and any other profile would end up in Shared's data.
+fn context_folder(profile: &Profile, dir: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+    let error = match dir.as_deref().map(keep_cookies_private) {
+        Some(Ok(())) => return Ok(dir),
+        Some(Err(error)) => format!("its sign-ins can't be kept private: {error}"),
+        None => "it has no folder".to_string(),
+    };
+    if profile.is_shared() {
+        eprintln!("gentle-shell-gpui: Shared won't save sign-ins: {error}");
+        return Ok(None);
+    }
+    Err(format!("The browser could not open this profile: {error}."))
+}
+
+/// Sign-ins are the user's alone: WebKit would create the file readable by
+/// everyone, and keeps the mode of one that exists.
+fn keep_cookies_private(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    std::fs::create_dir_all(dir)?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(dir.join("cookies"))?
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
 }
 
 fn connect() -> Option<RustConnection> {
@@ -160,12 +206,106 @@ impl Drop for FlushDisplay {
     }
 }
 
+/// Name the page as Safari on a Mac on the sites that turn WebKitGTK's own
+/// user agent away ([`gentle_core::browser::safari_user_agent`]), and as
+/// itself on every other.
+fn name_as_safari_where_needed(webview: &wry::WebView, url: &str) {
+    use webkit2gtk::{
+        LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt as _, PolicyDecisionType,
+        SettingsExt as _, URIRequestExt as _, WebResourceExt as _, WebViewExt as _,
+        glib::object::{Cast as _, ObjectExt as _},
+    };
+    use wry::WebViewExtUnix as _;
+    let page = webview.webview();
+    let Some(own) = page.settings().and_then(|settings| settings.user_agent()) else {
+        return;
+    };
+    let safari = move |url: &str| gentle_core::browser::safari_user_agent(url, &own);
+    let name = |page: &webkit2gtk::WebView, agent: Option<&str>| {
+        if let Some(settings) = page.settings() {
+            settings.set_user_agent(agent);
+        }
+    };
+    if let Some(agent) = safari(url) {
+        name(&page, Some(&agent));
+    }
+    // A load of Outlook was asked for and hasn't started: what fails until
+    // then is the load it replaces.
+    let asked = Rc::new(Cell::new(false));
+    // Before the request leaves, redirects included. Frames ask here too, and
+    // nothing tells them apart yet: the signals below take the name back.
+    page.connect_decide_policy({
+        let (safari, asked) = (safari.clone(), asked.clone());
+        move |page, decision, kind| {
+            if kind == PolicyDecisionType::NavigationAction
+                && let Some(mut action) = decision
+                    .downcast_ref::<NavigationPolicyDecision>()
+                    .and_then(|decision| decision.navigation_action())
+                && let Some(agent) = action
+                    .request()
+                    .and_then(|request| request.uri())
+                    .and_then(|url| safari(&url))
+            {
+                name(page, Some(&agent));
+                // A redirect's load is already under way.
+                asked.set(!action.is_redirect());
+            }
+            false
+        }
+    });
+    // The name the page showing goes by.
+    let settle = {
+        let safari = safari.clone();
+        move |page: &webkit2gtk::WebView| {
+            if page.uri().is_none_or(|url| safari(&url).is_none()) {
+                name(page, None);
+            }
+        }
+    };
+    page.connect_load_changed({
+        let (settle, asked) = (settle.clone(), asked.clone());
+        move |page, event| match event {
+            LoadEvent::Started => asked.set(false),
+            // Only now is the address the new page's when a page opened it itself.
+            LoadEvent::Committed => settle(page),
+            _ => {}
+        }
+    });
+    // The page never got there and the one before stays. Any address: a
+    // redirect may have left Outlook by then.
+    page.connect_load_failed({
+        let settle = settle.clone();
+        move |page, _, _, _| {
+            if !asked.get() {
+                settle(page);
+            }
+            false
+        }
+    });
+    // A frame's request, redirects included, left with the name; the page
+    // around it keeps its own. (`sent-request` would say it all, but its
+    // binding aborts without a redirect.)
+    page.connect_resource_load_started(move |page, resource, _| {
+        if page.main_resource().as_ref() == Some(resource) {
+            return;
+        }
+        let (page, safari, settle) = (page.downgrade(), safari.clone(), settle.clone());
+        let sent = move |resource: &webkit2gtk::WebResource| {
+            if let Some(page) = page.upgrade()
+                && resource.uri().is_some_and(|url| safari(&url).is_some())
+            {
+                settle(&page);
+            }
+        };
+        sent(resource);
+        resource.connect_uri_notify(sent);
+    });
+}
+
 pub(super) struct NativeView {
     webview: wry::WebView,
     // Wry queues destruction on GTK's display; flush after the view drops.
     _flush_display: FlushDisplay,
-    /// The profile's WebKit context (its data folder); kept while the view lives.
-    _context: Option<wry::WebContext>,
     /// Where it was last placed, and whether it showed.
     placed: Option<(Bounds<Pixels>, u32, bool)>,
     /// What is left of its window around the toasts over it; `None` while
@@ -210,35 +350,45 @@ impl NativeView {
         GTK.clone()?;
         let display = gtk::gdk::Display::default()
             .ok_or_else(|| "The browser could not find a GTK display.".to_string())?;
-        // Each profile is a WebKit context with a data folder of its own;
-        // Private keeps nothing; Shared is the default every page used before.
-        let mut context = (!profile.is_shared() && !profile.is_private())
-            .then(|| super::profile_dir(profile).map(|dir| wry::WebContext::new(Some(dir))))
-            .flatten();
-        let builder = match context.as_mut() {
-            Some(context) => wry::WebViewBuilder::new_with_web_context(context),
-            None => wry::WebViewBuilder::new(),
+        let build = |builder: wry::WebViewBuilder<'_>| {
+            let builder = builder
+                .with_incognito(profile.is_private())
+                .with_url(url)
+                // Runs before the page's own scripts (a device panel names its device).
+                .with_initialization_script(script.unwrap_or_default())
+                .with_background_color(background)
+                .with_bounds(start_rect())
+                .with_visible(false);
+            let builder = super::relay(builder, relays);
+            match sandbox {
+                Some(sandbox) => super::isolate(builder, sandbox),
+                None => builder,
+            }
+            .build_as_child(&host)
+        };
+        // A sandbox and Private keep nothing, so they take no profile's context.
+        let webview = if sandbox.is_some() || profile.is_private() {
+            build(wry::WebViewBuilder::new())
+        } else {
+            CONTEXTS.with_borrow_mut(|contexts| {
+                let context = match contexts.entry(profile.clone()) {
+                    Entry::Occupied(context) => context.into_mut(),
+                    Entry::Vacant(place) => {
+                        let dir = website_data(crate::shared::data_dir::app(), profile);
+                        let dir = context_folder(profile, dir)?;
+                        place.insert(wry::WebContext::new(dir))
+                    }
+                };
+                Ok::<_, String>(build(wry::WebViewBuilder::new_with_web_context(context)))
+            })?
         }
-        .with_incognito(profile.is_private())
-        .with_url(url)
-        // Runs before the page's own scripts (a device panel names its device).
-        .with_initialization_script(script.unwrap_or_default())
-        .with_background_color(background)
-        .with_bounds(start_rect())
-        .with_visible(false);
-        let builder = super::relay(builder, relays);
-        let webview = match sandbox {
-            Some(sandbox) => super::isolate(builder, sandbox),
-            None => builder,
-        }
-        .build_as_child(&host)
         .map_err(|error| {
             format!("The browser could not start: {error}. It needs WebKitGTK 4.1.")
         })?;
+        name_as_safari_where_needed(&webview, url);
         Ok(Self {
             webview,
             _flush_display: FlushDisplay(display),
-            _context: context,
             placed: None,
             clipped: None,
             reclip: false,
@@ -280,6 +430,21 @@ impl NativeView {
             shape(window, kept.as_deref());
             self.clipped = kept;
         }
+    }
+
+    /// Cancel the page's file choosers while an agent drives it.
+    pub(super) fn watch_file_chooser(&self, gate: Rc<RefCell<ChooserGate>>) {
+        use webkit2gtk::{FileChooserRequestExt as _, WebViewExt as _};
+        use wry::WebViewExtUnix as _;
+        self.webview
+            .webview()
+            .connect_run_file_chooser(move |_, chooser| {
+                let cancels = gate.borrow_mut().cancels();
+                if cancels {
+                    chooser.cancel();
+                }
+                cancels
+            });
     }
 
     pub(super) fn load_url(&self, url: &str) {
@@ -478,6 +643,55 @@ fn surface_png(surface: gtk::cairo::Surface) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use gpui_kit::{point, px, size};
+
+    #[test]
+    fn shared_keeps_its_website_data_and_private_keeps_none() {
+        let app = PathBuf::from("/data/gentle-shell-gpui");
+        assert_eq!(
+            website_data(Some(app.clone()), &Profile::Shared),
+            Some(app.clone())
+        );
+        assert_eq!(website_data(Some(app), &Profile::Private), None);
+    }
+
+    #[test]
+    fn a_cookies_file_is_only_the_users_and_keeps_what_it_holds() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |file: &Path| file.metadata().unwrap().permissions().mode() & 0o777;
+        let home = std::env::temp_dir().join(format!("gs-cookies-{}", std::process::id()));
+        let dir = home.join("browser-profiles/agent");
+        let file = dir.join("cookies");
+        keep_cookies_private(&dir).unwrap();
+        assert_eq!(mode(&file), 0o600);
+        // One an earlier version wrote.
+        std::fs::write(&file, "a sign-in").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        keep_cookies_private(&dir).unwrap();
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a sign-in");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn only_shared_opens_without_its_folder() {
+        let home = std::env::temp_dir().join(format!("gs-folder-{}", std::process::id()));
+        let good = home.join("agent");
+        // A file where the folder should be: nothing can be kept in it.
+        std::fs::create_dir_all(&home).unwrap();
+        let bad = home.join("not-a-folder");
+        std::fs::write(&bad, "").unwrap();
+        for profile in [Profile::Shared, Profile::Agent] {
+            assert_eq!(
+                context_folder(&profile, Some(good.clone())),
+                Ok(Some(good.clone()))
+            );
+        }
+        for dir in [Some(bad), None] {
+            assert_eq!(context_folder(&Profile::Shared, dir.clone()), Ok(None));
+            assert!(context_folder(&Profile::Agent, dir).is_err());
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
 
     #[test]
     fn start_survives_a_screen_without_physical_size() {

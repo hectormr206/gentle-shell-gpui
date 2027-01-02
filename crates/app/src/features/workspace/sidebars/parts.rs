@@ -13,6 +13,22 @@ pub(in super::super) const ROW: f32 = 26.;
 /// the tab's icon lines up with the workspace's badge.
 pub(super) const INDENT: f32 = 22.;
 
+/// What a row's × does.
+pub(super) type RowClose = Box<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
+
+/// What sets a session row apart from another drawn alike.
+pub(super) struct RowChrome {
+    pub id: ElementId,
+    pub tip: SharedString,
+    pub icon: Icon,
+    pub close_id: ElementId,
+    pub close_selector: String,
+    pub close_tip: SharedString,
+    pub close: RowClose,
+    /// The × shows without the pointer on the row, as a shell's always has.
+    pub close_always: bool,
+}
+
 impl Workspace {
     /// The navigator's own compact/expand control, mirroring the right rail.
     pub(super) fn sidebar_compact_button(
@@ -165,8 +181,6 @@ impl Workspace {
         indent: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tip = tab.tooltip(cx);
-        let selected = self.is_tab_selected(tab.space, tab.id);
         let id = tab.id;
         let close_tip: SharedString = format!(
             "{} \"{}\"",
@@ -174,11 +188,53 @@ impl Workspace {
             tab.title
         )
         .into();
-        let row = h_flex()
-            .id(SharedString::from(format!(
-                "sidebar-tab-{}-{}",
-                tab.space, tab.index
-            )))
+        // A shell under its machine keeps its ×'s name: it ends the shell.
+        let shell = matches!(
+            &tab.under_machine,
+            Some(super::UnderMachine {
+                item: crate::features::workspaces::MachineItem::Terminal(_),
+                ..
+            })
+        );
+        let chrome = RowChrome {
+            id: SharedString::from(format!("sidebar-tab-{}-{}", tab.space, tab.index)).into(),
+            tip: tab.tooltip(cx),
+            icon: Self::tab_icon(tab),
+            close_id: ("sidebar-close-tab", id).into(),
+            close_selector: if shell {
+                "close-relay-terminal".into()
+            } else {
+                format!("sidebar-close-tab-{}-{}", tab.space, tab.index)
+            },
+            close_tip,
+            close: Box::new(move |this, window, cx| this.close_tab_by_id(id, window, cx)),
+            close_always: shell,
+        };
+        let row = self.row_chrome(tab, indent, chrome, cx);
+        self.tab_row_behavior(row, tab, cx)
+    }
+
+    /// A session row as drawn, with no behavior but its ×.
+    pub(super) fn row_chrome(
+        &self,
+        tab: &TabEntry,
+        indent: f32,
+        chrome: RowChrome,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let RowChrome {
+            id,
+            tip,
+            icon,
+            close_id,
+            close_selector,
+            close_tip,
+            close,
+            close_always,
+        } = chrome;
+        let selected = self.is_tab_selected(tab.space, tab.id);
+        h_flex()
+            .id(id)
             .group("sidebar-tab")
             .relative()
             .child(self.track_tab_row(tab.id, TabListKind::Accordion))
@@ -205,8 +261,10 @@ impl Workspace {
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
             .when(tab.shown, |d| {
+                let id = tab.id;
                 d.child(
                     div()
+                        .debug_selector(move || format!("sidebar-tab-active-{id}"))
                         .absolute()
                         .left_0()
                         .top(rems(6. / 16.))
@@ -216,7 +274,7 @@ impl Workspace {
                         .bg(ui::petal()),
                 )
             })
-            .child(Self::tab_icon(tab))
+            .child(icon)
             .child(self.tab_title(
                 tab,
                 ui::SIDEBAR_TEXT_SIZE,
@@ -232,16 +290,22 @@ impl Workspace {
                     .as_ref()
                     .filter(|_| crate::features::session::todo_style::tab_progress(cx)),
                 |d, brief| {
-                    d.child(crate::features::workspace::view::tab_todo_ring(
-                        ("sidebar-tab-todo", tab.id),
-                        brief,
-                        13.,
-                    ))
+                    let id = tab.id;
+                    d.child(
+                        crate::features::workspace::view::tab_todo_ring(
+                            ("sidebar-tab-todo", tab.id),
+                            brief,
+                            13.,
+                        )
+                        .debug_selector(move || format!("sidebar-tab-todo-{id}")),
+                    )
                 },
             )
             .when(tab.panes > 1, |d| {
+                let id = tab.id;
                 d.child(
                     div()
+                        .debug_selector(move || format!("sidebar-tab-panes-{id}"))
                         .flex_none()
                         .font_family(ui::mono())
                         .text_size(ui::code_rems(ui::SIDEBAR_METADATA_SIZE))
@@ -251,7 +315,8 @@ impl Workspace {
             })
             .child(
                 div()
-                    .id(("sidebar-close-tab", id))
+                    .id(close_id)
+                    .debug_selector(move || close_selector.clone())
                     .role(Role::Button)
                     .aria_label(close_tip.clone())
                     .flex_none()
@@ -262,7 +327,7 @@ impl Workspace {
                     .rounded_md()
                     .text_color(ui::faint())
                     // Reserve the same space in every row, even before hover.
-                    .when(!tab.shown, |d| {
+                    .when(!tab.shown && !close_always, |d| {
                         d.invisible().group_hover("sidebar-tab", |s| s.visible())
                     })
                     // No `.occlude()`: it would stop the row from counting as
@@ -274,12 +339,11 @@ impl Workspace {
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.close_tab_by_id(id, window, cx);
+                        close(this, window, cx);
                     }))
                     .child(Icon::new(IconName::X).xsmall())
                     .test_support(),
-            );
-        self.tab_row_behavior(row, tab, cx)
+            )
     }
 
     /// Individual panes under a split tab, including restored placeholders.
@@ -352,6 +416,7 @@ impl Workspace {
                         .cursor_pointer()
                         .when(selected, |d| d.bg(ui::raised()))
                         .hover(|d| d.bg(ui::surface_hover()))
+                        .debug_selector(move || format!("sidebar-split-{tab_id}-{index}"))
                         .child(Icon::new(kind.icon()).small().text_color(color))
                         .child(
                             div()

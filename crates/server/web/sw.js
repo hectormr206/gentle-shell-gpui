@@ -69,6 +69,20 @@ function networkFirst(request, key) {
 
 const sessionUrl = (data) => new URL(`./#/s/${encodeURIComponent(data.machine)}/${encodeURIComponent(data.session)}`, scope).href;
 
+// The address `page` shows now. Its own `url` stays at the one it was opened
+// at, whatever screen it moved to since, so the page is asked. One that
+// doesn't answer counts as showing nothing.
+const shownBy = (page) => new Promise((resolve) => {
+  const { port1, port2 } = new MessageChannel();
+  const settle = (url) => {
+    port1.close();
+    resolve(url);
+  };
+  port1.onmessage = (event) => settle(event.data);
+  setTimeout(settle, 1000);
+  page.postMessage({ where: true }, [port2]);
+});
+
 self.addEventListener('push', (event) => {
   let data = {};
   try {
@@ -80,8 +94,8 @@ self.addEventListener('push', (event) => {
     // Someone reading that session right now needs no notification.
     if (data.machine && data.session) {
       const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-      const url = sessionUrl(data);
-      if (windows.some((w) => w.focused && w.visibilityState === 'visible' && w.url === url)) return;
+      const read = windows.filter((w) => w.focused && w.visibilityState === 'visible');
+      if ((await Promise.all(read.map(shownBy))).includes(sessionUrl(data))) return;
     }
     const tag = data.machine && data.session ? `${data.machine}\n${data.session}` : 'gentle-shell';
     await self.registration.showNotification(data.title || 'Gentle Shell', {

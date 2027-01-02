@@ -482,6 +482,133 @@
 		});
 	}
 
+	const isFileInput = (el) => el?.tagName === "INPUT" && el.type === "file" && !el.disabled;
+
+	// Every input under `root`, also those in shadow trees.
+	const pageInputs = (root) =>
+		[...root.querySelectorAll("*")].flatMap((el) => [
+			...(el.tagName === "INPUT" ? [el] : []),
+			...(el.shadowRoot ? pageInputs(el.shadowRoot) : []),
+		]);
+
+	// Run `click` and keep every file input that asks from opening a chooser,
+	// until the click's handlers and their microtasks ran (no other task can
+	// run meanwhile, so nothing else on the page is caught); those inputs, each
+	// with whether the page must still have it later.
+	// WebKit activates an input (`DOMActivate`) after its click's handlers and
+	// only if none refused.
+	async function askedBy(click) {
+		// Each input that asked, and whether it was in the page then.
+		const asked = new Map();
+		const kept = new Set(pageInputs(document));
+		const caught = (e) => {
+			const el = e.composedPath()[0];
+			if (!isFileInput(el) || e.defaultPrevented) return;
+			e.preventDefault();
+			asked.set(el, el.isConnected);
+		};
+		const proto = HTMLInputElement.prototype;
+		const originals = ["click", "showPicker"].map((name) => [name, Object.getOwnPropertyDescriptor(proto, name)]);
+		const { click: nativeClick, showPicker } = proto;
+		const wrap = (name, value) => Object.defineProperty(proto, name, { value, configurable: true, writable: true });
+		const wrappedClick = function () {
+			// The event of an input that isn't in the page never gets to the window.
+			this.addEventListener("DOMActivate", caught, true);
+			try {
+				nativeClick.call(this);
+			} finally {
+				this.removeEventListener("DOMActivate", caught, true);
+			}
+		};
+		const wrappedPicker = function () {
+			if (isFileInput(this)) asked.set(this, this.isConnected);
+			else showPicker.call(this);
+		};
+		try {
+			addEventListener("DOMActivate", caught, true);
+			wrap("click", wrappedClick);
+			wrap("showPicker", wrappedPicker);
+			click();
+			// One made for this click is often taken out right after asking; one
+			// that was there before, or stayed until now, is the page's.
+			for (const el of asked.keys()) if (el.isConnected) kept.add(el);
+			for (let i = 0; i < 100; i++) await null;
+		} finally {
+			for (const [name, own] of originals) {
+				if (own) Object.defineProperty(proto, name, own);
+				else delete proto[name];
+			}
+			removeEventListener("DOMActivate", caught, true);
+		}
+		return [...asked].map(([input, was]) => ({ input, attached: input.isConnected || (was && kept.has(input)) }));
+	}
+
+	// The upload under way: its input, what the input takes and the files so far.
+	let uploading = null;
+
+	// The upload under way, while its input is still the one that asked: every
+	// step checks, so a page that changes it gets no more content.
+	function currentUpload(token) {
+		if (uploading?.token !== token) throw fail("interrupted", "the page was reloaded or another upload started; the input got no file");
+		const { input, multiple, accept, attached } = uploading;
+		// One the page took out (a form drawn again) is no longer the form's.
+		const removed = attached && !input.isConnected;
+		if (removed || !isFileInput(input) || input.multiple !== multiple || input.accept !== accept) {
+			uploading = null;
+			throw fail("changed", "the page replaced or changed the file input meanwhile; it got no file");
+		}
+		return uploading;
+	}
+
+	// This document: what loads after it, a reload included, has another.
+	const here = `${performance.timeOrigin} ${Math.random()}`;
+
+	const site = () => (location.origin === "null" ? location.href : location.origin);
+
+	// Click `target` for the one file input that asks for files, if this is
+	// still the document `page`.
+	async function upload(token, page, target) {
+		if (page !== here) throw fail("interrupted", "the page was reloaded or left before its input was clicked; it got no file");
+		const el = find(target);
+		let clicked;
+		const inputs = await askedBy(() => {
+			el.scrollIntoView({ block: "center", inline: "center" });
+			clicked = perform(el, "click", "", 0, () => false);
+		});
+		// Now: what the page's own handlers left, before it has time for more.
+		const [first] = inputs.map(({ input, attached }) => ({ input, attached, multiple: input.multiple, accept: input.accept }));
+		await clicked;
+		if (inputs.length > 1) throw fail("ambiguous", "the click asked for files for more than one input; target the file input");
+		if (!inputs.length)
+			throw fail("no_chooser", "the click asked for no file; if the page asks later, target the file input itself (one inside a frame can't be reached)");
+		uploading = { token, ...first, files: [] };
+		const { multiple, accept } = currentUpload(token);
+		return { multiple, accept };
+	}
+
+	// More content for file `index`; a large file comes in several parts.
+	function uploadPart(token, index, name, type, base64) {
+		const { files } = currentUpload(token);
+		const text = atob(base64);
+		const bytes = new Uint8Array(text.length);
+		for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+		files[index] ??= { name, type, parts: [] };
+		files[index].parts.push(new Blob([bytes]));
+		return { done: true };
+	}
+
+	// Give the files to the input, as a chooser would.
+	function uploadDone(token) {
+		const { input, files } = currentUpload(token);
+		uploading = null;
+		const data = new DataTransfer();
+		for (const { name, type, parts } of files) data.items.add(new File(parts, name, { type }));
+		input.files = data.files;
+		input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+		input.dispatchEvent(new Event("change", { bubbles: true }));
+		return { url: location.href, title: document.title };
+	}
+
 	// An eval's value as JSON: elements by ref, anything else as text.
 	function plain(value) {
 		if (value === undefined) return null;
@@ -496,6 +623,9 @@
 
 	const fns = {
 		snapshot,
+		uploadPage: () => ({ page: here, site: site() }),
+		upload,
+		uploadPart,
 		wait,
 		pick,
 		state: () => ({ url: location.href, title: document.title, loading: document.readyState !== "complete" }),
@@ -505,10 +635,12 @@
 		},
 	};
 
+	const failure = (e) => ({ error: { kind: e.kind || "failed", message: String(e?.message ?? e) } });
+
 	const settle = (id, promise) =>
 		promise.then(
 			(value) => (results[id] = { ok: value }),
-			(e) => (results[id] = { error: { kind: e.kind || "failed", message: String(e?.message ?? e) } }),
+			(e) => (results[id] = failure(e)),
 		);
 
 	window.__gentleBrowser = {
@@ -526,6 +658,17 @@
 		start(id, thunk) {
 			settle(id, Promise.resolve().then(thunk).then(plain));
 			return "started";
+		},
+		// Fills the input and says how that went in the same step, so no answer
+		// is lost to a page that leaves on it. After `until` nobody waits for it
+		// and the page may be the user's: too late.
+		give(token, until) {
+			try {
+				if (Date.now() > until) throw fail("timeout", "the page took too long; its input got no file");
+				return JSON.stringify({ ok: uploadDone(token) });
+			} catch (e) {
+				return JSON.stringify(failure(e));
+			}
 		},
 		take(id) {
 			if (!(id in results)) return "";

@@ -28,6 +28,7 @@
 //! gentle-shell-server stdio              bridge stdin and stdout to the server (SSH)
 //! gentle-shell-server list [--json]      this machine's sessions
 //! gentle-shell-server rpc <id>           one session in Pi's RPC protocol, on stdin and stdout
+//! gentle-shell-server continue-interrupted [on|off]  whether what a stop cut goes on by itself
 //! gentle-shell-server install [OPTIONS]  start at boot and keep running logged out
 //! gentle-shell-server uninstall          undo install
 //! gentle-shell-server version
@@ -89,6 +90,12 @@ Commands:
              session <id>, as one more client, starting the server if
              needed; end of input or Ctrl+C detaches, the agent runs on.
              From another machine: ssh HOST gentle-shell-server rpc <id>
+  continue-interrupted [on|off]
+             Whether the sessions that were working when the server stopped
+             (an update, a crash, a reboot) go on by themselves once it is
+             back: each gets one message that says to check what was done
+             before repeating anything. Off by default; without on or off it
+             says which. It counts from the next time the server starts
   install    Start the server with this machine or session, and now, with
              the options given (systemd, launchd, or the Windows Run key)
   uninstall  Undo install
@@ -191,10 +198,26 @@ fn run(command: &str) -> anyhow::Result<()> {
             [session] if !session.starts_with('-') => rpc::rpc(&paths, session),
             _ => anyhow::bail!("usage: gentle-shell-server rpc <session id>"),
         },
+        "continue-interrupted" => continue_interrupted(&paths),
         "install" => service::install(&paths, &options()?),
         "uninstall" => service::uninstall(&paths),
         other => anyhow::bail!("unknown command {other:?}; see gentle-shell-server help"),
     }
+}
+
+/// Say whether interrupted sessions go on by themselves, or choose it.
+fn continue_interrupted(paths: &paths::Paths) -> anyhow::Result<()> {
+    use host::continues::{enable, enabled};
+    match arguments().iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => println!("{}", if enabled(&paths.dir) { "on" } else { "off" }),
+        [choice @ ("on" | "off")] => {
+            paths.create()?;
+            enable(&paths.dir, choice == "on")?;
+            println!("{choice} from the next time the server starts");
+        }
+        _ => anyhow::bail!("usage: gentle-shell-server continue-interrupted [on|off]"),
+    }
+    Ok(())
 }
 
 /// The options after the command.

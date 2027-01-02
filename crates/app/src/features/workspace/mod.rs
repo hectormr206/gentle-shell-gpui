@@ -63,6 +63,7 @@ mod floating_terminal;
 pub(crate) mod last_tab;
 mod layout;
 mod leader;
+mod machine_rows;
 mod menu;
 #[cfg(test)]
 mod other_agents_tests;
@@ -76,6 +77,7 @@ pub(crate) mod remote_close;
 mod render;
 mod responsive;
 mod right_sidebar;
+mod session_menu;
 mod shell_watch;
 mod side_panels;
 mod sidebar_motion;
@@ -98,7 +100,9 @@ pub(crate) use view::tests::isolated_with_shell;
 #[cfg(test)]
 pub(crate) use view::tests::settings_capture_window;
 
-use menu::{AddMenu, AddMenuAction, OpenMenu, SpaceMenuItem, WorkspaceRename, deferred_item};
+use menu::{
+    AddMenu, AddMenuAction, OpenMenu, SpaceMenuItem, SpaceRow, WorkspaceRename, deferred_item,
+};
 
 use leader::LeaderSelection;
 
@@ -1034,7 +1038,7 @@ impl Workspace {
             leader: None,
             selected_machine: None,
             tab_remote_roots: HashMap::new(),
-            remote_closed: Default::default(),
+            remote_closed: saved.closed_machine_folders.into_iter().collect(),
             resuming_there: Vec::new(),
             which_key: None,
             tab_list: sidebars::TabList::new(cx),
@@ -1047,6 +1051,7 @@ impl Workspace {
             machine_spaces: sidebars::MachineSpaces::restored(
                 saved.machine_workspaces,
                 saved.machine_pins,
+                saved.machine_orders,
                 saved.folded_machines,
             ),
             music,

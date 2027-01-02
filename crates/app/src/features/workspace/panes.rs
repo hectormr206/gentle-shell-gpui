@@ -1836,15 +1836,7 @@ impl Workspace {
         if self.end_relay_pane(pane, window, cx) {
             return;
         }
-        let unsaved = self.unsaved_titles([pane], cx);
-        let busy = self.busy_titles([pane], cx);
-        if unsaved.is_empty() && busy.is_empty() {
-            self.close_pane_now(pane, window, cx);
-        } else {
-            self.confirm_close(unsaved, busy, window, cx, move |this, window, cx| {
-                this.close_pane_now(pane, window, cx)
-            });
-        }
+        self.close_agent_pane(pane, window, cx);
     }
 
     /// Explicit close of a relay shell waits for the relay to end it.
@@ -1908,13 +1900,7 @@ impl Workspace {
         cx: &mut Context<Self>,
         then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        let names = |titles: &[SharedString]| {
-            titles
-                .iter()
-                .map(|t| format!("\u{201c}{}\u{201d}", t.trim_end_matches(" •")))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+        let names = quoted_titles;
         let title = match (unsaved.len(), busy.len()) {
             (0, 1) => format!(
                 "{} {} {}",
@@ -1941,44 +1927,7 @@ impl Workspace {
             _ => language::text(cx, "workspace.close.mixed"),
         };
         // The alert's build closure is `Fn`: the title and buttons are cloned.
-        let mut lines = Vec::new();
-        if !unsaved.is_empty() {
-            lines.push(format!(
-                "{} {} {} {} {}",
-                language::text(cx, "workspace.close.unsaved.prefix"),
-                names(&unsaved),
-                language::text(cx, "workspace.close.unsaved.lost"),
-                ui::shortcut("S"),
-                language::text(cx, "workspace.close.unsaved.saves")
-            ));
-        }
-        if !busy.is_empty() {
-            lines.push(format!(
-                "{} {} {} {}. {}: {} {}",
-                names(&busy),
-                language::text(
-                    cx,
-                    if busy.len() == 1 {
-                        "workspace.close.busy.is"
-                    } else {
-                        "workspace.close.busy.are"
-                    }
-                ),
-                language::text(cx, "workspace.close.busy.working"),
-                language::text(
-                    cx,
-                    if busy.len() == 1 {
-                        "workspace.close.busy.it"
-                    } else {
-                        "workspace.close.busy.them"
-                    }
-                ),
-                language::text(cx, "workspace.close.kept"),
-                closed::reopen_keys(cx),
-                language::text(cx, "workspace.close.reopens")
-            ));
-        }
-        let description = lines.join(" ");
+        let description = close_warnings(&unsaved, &busy, cx);
         let ok = if busy.is_empty() {
             language::text(cx, "workspace.close.ok_unsaved")
         } else {
@@ -2090,13 +2039,13 @@ impl Workspace {
             self.close_unbuilt_tab(space, index, window, cx);
             return;
         }
-        if self.ask_remote_close(space, index, window, cx) {
+        let Some(close) = self.ask_remote_close(space, index, window, cx) else {
             return;
-        }
+        };
         let leaves = self.spaces[space].tabs[index].leaves();
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
         let busy = self.busy_titles(leaves, cx);
-        self.close_tab_after_checks(space, index, unsaved, busy, window, cx);
+        self.close_tab_after_checks(space, index, (unsaved, busy), close, window, cx);
     }
 
     /// Close tab `index` once its unsaved files and busy agents were settled:
@@ -2105,13 +2054,15 @@ impl Workspace {
         &mut self,
         space: usize,
         index: usize,
-        unsaved: Vec<SharedString>,
-        busy: Vec<SharedString>,
+        (unsaved, busy): (Vec<SharedString>, Vec<SharedString>),
+        close: super::remote_close::CloseAnswer,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if unsaved.is_empty() && busy.is_empty() {
-            self.request_tab_close(space, index, window, cx);
+            if self.settle_remote_close(space, index, &close, window, cx) {
+                self.request_tab_close(space, index, window, cx);
+            }
             return;
         }
         let Some(id) = self
@@ -2128,7 +2079,9 @@ impl Workspace {
                 .spaces
                 .get(space)
                 .and_then(|s| s.tabs.iter().position(|t| t.id == id));
-            if let Some(index) = index {
+            if let Some(index) = index
+                && this.settle_remote_close(space, index, &close, window, cx)
+            {
                 this.request_tab_close(space, index, window, cx);
             }
         };
@@ -2336,6 +2289,56 @@ pub(super) fn close_unbuilt_agents(saved: &SavedTab, cx: &mut App) {
         let here = gentle_core::remote_machines::THIS_MACHINE;
         let _ = crate::features::remote::close_session(here, served, undo, cx);
     }
+}
+
+fn quoted_titles(titles: &[SharedString]) -> String {
+    titles
+        .iter()
+        .map(|t| format!("\u{201c}{}\u{201d}", t.trim_end_matches(" •")))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What closing would lose: the files not saved, then the agents at work.
+pub(super) fn close_warnings(unsaved: &[SharedString], busy: &[SharedString], cx: &App) -> String {
+    let mut lines = Vec::new();
+    if !unsaved.is_empty() {
+        lines.push(format!(
+            "{} {} {} {} {}",
+            language::text(cx, "workspace.close.unsaved.prefix"),
+            quoted_titles(unsaved),
+            language::text(cx, "workspace.close.unsaved.lost"),
+            ui::shortcut("S"),
+            language::text(cx, "workspace.close.unsaved.saves")
+        ));
+    }
+    if !busy.is_empty() {
+        lines.push(format!(
+            "{} {} {} {}. {}: {} {}",
+            quoted_titles(busy),
+            language::text(
+                cx,
+                if busy.len() == 1 {
+                    "workspace.close.busy.is"
+                } else {
+                    "workspace.close.busy.are"
+                }
+            ),
+            language::text(cx, "workspace.close.busy.working"),
+            language::text(
+                cx,
+                if busy.len() == 1 {
+                    "workspace.close.busy.it"
+                } else {
+                    "workspace.close.busy.them"
+                }
+            ),
+            language::text(cx, "workspace.close.kept"),
+            closed::reopen_keys(cx),
+            language::text(cx, "workspace.close.reopens")
+        ));
+    }
+    lines.join(" ")
 }
 
 #[cfg(test)]

@@ -96,6 +96,8 @@ fn sample() -> SavedState {
         project_groups: Vec::new(),
         machine_workspaces: Vec::new(),
         machine_pins: Vec::new(),
+        closed_machine_folders: Vec::new(),
+        machine_orders: Vec::new(),
         folded_machines: Vec::new(),
         command_center: Vec::new(),
     }
@@ -569,6 +571,63 @@ fn tab_stamps_round_trip_and_are_optional() {
     let back: SavedState = serde_json::from_value(json).unwrap();
     assert_eq!(back.workspaces, state.workspaces);
     assert!(back.workspaces[1].tabs[0].stamps.is_unset());
+}
+
+/// Machine folder folds: absent from a file written before them, which is
+/// written back without the key; kept through a round trip otherwise.
+#[test]
+fn closed_machine_folders_round_trip_and_stay_out_of_old_files() {
+    let old = serde_json::json!({
+        "workspaces": [{ "name": "General", "root": "/general" }],
+        "machine_pins": [{ "machine": "m", "session": "s" }]
+    });
+    let state: SavedState = serde_json::from_value(old).unwrap();
+    assert!(state.closed_machine_folders.is_empty());
+    let written = serde_json::to_value(&state).unwrap();
+    assert!(written.get("closed_machine_folders").is_none());
+    assert_eq!(written["workspaces"][0]["name"], "General");
+    assert_eq!(written["machine_pins"][0]["session"], "s");
+    assert_eq!(
+        serde_json::from_value::<SavedState>(written).unwrap(),
+        state
+    );
+
+    let mut folded = state;
+    folded.closed_machine_folders = vec!["m\u{1}/srv/a".into()];
+    let written = serde_json::to_value(&folded).unwrap();
+    assert_eq!(
+        serde_json::from_value::<SavedState>(written).unwrap(),
+        folded
+    );
+}
+
+/// The order given by hand to another machine's rows: absent from older
+/// files, which are written back without the key; kept otherwise, and an
+/// entry from a newer build is dropped rather than the file.
+#[test]
+fn machine_orders_round_trip_and_stay_out_of_old_files() {
+    let old: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [{ "name": "General", "root": "/general" }]
+    }))
+    .unwrap();
+    assert!(old.machine_orders.is_empty());
+    let written = serde_json::to_value(&old).unwrap();
+    assert!(written.get("machine_orders").is_none());
+
+    let state: SavedState = serde_json::from_value(serde_json::json!({
+        "workspaces": [{ "name": "General", "root": "/general" }],
+        "machine_orders": [
+            { "machine": "m", "container": "f:/srv/a", "items": [{ "session": "b" }] },
+            { "from": "a newer build" }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(state.machine_orders.len(), 1);
+    let written = serde_json::to_value(&state).unwrap();
+    assert_eq!(
+        serde_json::from_value::<SavedState>(written).unwrap(),
+        state
+    );
 }
 
 /// What is written in the Command center round-trips. A file from before it

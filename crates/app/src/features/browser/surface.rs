@@ -62,6 +62,15 @@ pub struct WebSurface {
     sandbox: Option<Sandbox>,
     /// Where the page keeps its cookies and storage.
     profile: Profile,
+    /// Who answers the page's file choosers.
+    #[cfg(target_os = "linux")]
+    chooser: Rc<RefCell<gentle_core::browser::ChooserGate>>,
+    /// How many times the page was handed back to the user.
+    #[cfg(target_os = "linux")]
+    handovers: u64,
+    /// Each one open while an upload's files are going into their input.
+    #[cfg(target_os = "linux")]
+    giving: Vec<async_channel::Receiver<()>>,
     /// An agent drives it: out of sight it keeps its native view (and its
     /// page) instead of dropping them.
     live: bool,
@@ -157,6 +166,12 @@ impl WebSurface {
             script,
             sandbox: None,
             profile: Profile::Shared,
+            #[cfg(target_os = "linux")]
+            chooser: Default::default(),
+            #[cfg(target_os = "linux")]
+            handovers: 0,
+            #[cfg(target_os = "linux")]
+            giving: Vec::new(),
             live: false,
             covered: false,
             hidden: false,
@@ -258,9 +273,45 @@ impl WebSurface {
     /// While live, hiding keeps the page running out of sight.
     pub fn set_live(&mut self, live: bool, cx: &mut Context<Self>) {
         self.live = live;
+        #[cfg(target_os = "linux")]
+        {
+            self.chooser.borrow_mut().driven = live;
+            self.handovers += u64::from(!live);
+        }
         if !live && self.hidden {
             self.hide(cx);
         }
+    }
+
+    /// Which stretch of agent driving this is, `None` on the user's page: an
+    /// upload started before the page was handed back must not go on after an
+    /// agent drives it again.
+    #[cfg(target_os = "linux")]
+    pub(super) fn drive(&self) -> Option<u64> {
+        self.live.then_some(self.handovers)
+    }
+
+    /// An upload's files go into their input until `given` closes.
+    #[cfg(target_os = "linux")]
+    pub(super) fn set_giving(&mut self, given: async_channel::Receiver<()>) {
+        self.giving.retain(|given| !given.is_closed());
+        self.giving.push(given);
+    }
+
+    /// Closes once the files going into an input are in, for one of the
+    /// uploads doing that; `None` when none is.
+    #[cfg(target_os = "linux")]
+    pub(super) fn giving(&self) -> Option<async_channel::Receiver<()>> {
+        self.giving.iter().find(|given| !given.is_closed()).cloned()
+    }
+
+    /// How many file choosers were cancelled because an agent drives the page
+    /// (none off Linux, where they open as for the user).
+    pub(super) fn blocked_choosers(&self) -> u64 {
+        #[cfg(target_os = "linux")]
+        return self.chooser.borrow().blocked();
+        #[cfg(not(target_os = "linux"))]
+        0
     }
 
     /// The page runs: its native view exists.
@@ -285,6 +336,13 @@ impl WebSurface {
             window,
             cx,
         );
+    }
+
+    /// As while its native view is being built, which no test does.
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn starting(&mut self) {
+        self.creating = true;
+        self.failed = None;
     }
 
     /// Why the page can't run, if it can't.
@@ -640,6 +698,10 @@ impl WebSurface {
                             if surface.pane_leader.borrow().is_some() {
                                 view.watch_pane_leader(surface.pane_leader.clone());
                             }
+                            // Before GTK's loop runs again: a page may open a
+                            // chooser as it loads.
+                            #[cfg(target_os = "linux")]
+                            view.watch_file_chooser(surface.chooser.clone());
                             // The page moved on while the view was starting.
                             if surface.url != url
                                 && let Some(page) = loadable(&surface.url)

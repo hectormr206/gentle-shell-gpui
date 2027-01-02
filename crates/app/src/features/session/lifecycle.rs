@@ -279,6 +279,9 @@ impl SessionView {
         self.backend.pending_session = None;
         self.backend.launching_session = None;
         self.restored_title = None;
+        // So does a name given here the old folder's agent never took.
+        self.pending_name.forget();
+        self.name_answer = None;
         if self.backend.started {
             self.start(window, cx);
         } else {
@@ -581,9 +584,23 @@ impl SessionView {
         self.backend.status = BackendStatus::Starting;
         self.backend.launching_session = None;
         self.backend.opening = false;
-        self.identity.backend_gone();
         self.history.clear();
         self.awaiting_workspace_snapshot = false;
+        // A switch asked of the backend before this one is never answered:
+        // the tab is still on the conversation it was leaving. A name given
+        // meanwhile is its too when this start resumes it, as when a switch
+        // fails; one that asks for the switch again leaves the name waiting
+        // for where it goes.
+        let asked = self.identity.current();
+        self.identity.backend_gone();
+        let kept = self.identity.current();
+        if asked != kept {
+            if self.backend.pending_session == self.session_file() {
+                self.pending_name.move_to(asked, kept);
+            } else {
+                self.switch_reasked = Some(asked);
+            }
+        }
         self.reconnecting = false;
         self.backend.stderr.clear();
         #[cfg(test)]
@@ -615,8 +632,13 @@ impl SessionView {
         self.activity.jobs.clear();
         self.activity.job_commands.clear();
         self.activity.phase = None;
+        self.activity.turn_end.cancel();
+        // What the server listed was of the backend that is gone.
+        self.activity.remote_turn = Default::default();
         self.todo.apply(Vec::new());
         self.session_name = None;
+        // A name the old backend never answered goes to this one.
+        self.pending_name.resend();
         self.title = None;
         self.capture = None;
         self.usage.compacting = false;
@@ -914,6 +936,7 @@ impl SessionView {
         if matches!(self.backend.status, BackendStatus::Ready(Link::Remote(_))) {
             self.awaiting_workspace_snapshot = true;
             self.remote_shown = None;
+            self.remote_start = None;
             return;
         }
         self.sync_genui_mode(cx);
@@ -1163,6 +1186,13 @@ impl SessionView {
         }
     }
 
+    /// The person replaced the conversation (a new, resumed or forked one):
+    /// forget it, and the end of it still waiting to be told.
+    pub(super) fn replace_conversation(&mut self) {
+        self.reset_conversation();
+        self.activity.remote_turn.replaced();
+    }
+
     /// Forget the conversation shown, for another one on the same backend.
     pub(super) fn reset_conversation(&mut self) {
         self.conversation_read = false;
@@ -1175,6 +1205,7 @@ impl SessionView {
         self.todo.apply(Vec::new());
         self.activity.jobs.clear();
         self.activity.phase = None;
+        self.activity.turn_end.cancel();
         self.session_name = None;
         self.restored_title = None;
         self.activity.agents = None;
@@ -1187,6 +1218,14 @@ impl SessionView {
 }
 
 impl SessionView {
+    /// Follow `session`, a played connection, as this tab's backend: for
+    /// tests that read what the tab sends its machine.
+    #[cfg(all(test, unix))]
+    pub(crate) fn attach_played(&mut self, session: std::sync::Arc<pi_rpc::remote::RemoteSession>) {
+        self.backend.started = true;
+        self.backend.status = BackendStatus::Ready(Link::Remote(session));
+    }
+
     /// Run `spec` as this tab's backend, its records applied as `start`
     /// applies a resolved one's: for tests with a stand-in backend.
     #[cfg(all(test, unix))]

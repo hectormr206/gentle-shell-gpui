@@ -346,7 +346,7 @@ impl Workspace {
                         let tab_menu = TabMenu {
                             space: self.current,
                             id: tab.id,
-                            can_rename: kind == PaneKind::Agent && tab.is_built(),
+                            can_rename: kind == PaneKind::Agent,
                             pinned: tab.pinned,
                             can_up: false,
                             can_down: false,
@@ -2195,11 +2195,18 @@ done"#;
                     self.barriers += 1;
                     let name = format!("barrier {}", self.barriers);
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                    while self.session.read_with(&self.cx, |view, _| view.title()) != name {
+                    // The tab shows a name at once: only one that no longer
+                    // waits for its agent was answered.
+                    let answered =
+                        |view: &SessionView| view.chosen_name().is_none() && view.title() == name;
+                    while !self.session.read_with(&self.cx, |view, _| answered(view)) {
                         assert!(std::time::Instant::now() < deadline, "no answer");
-                        // Again each time: a `get_state` answer takes the name away.
-                        self.session
-                            .update(&mut self.cx, |view, cx| view.rename(name.clone(), cx));
+                        // Again once answered: a `get_state` answer takes the name away.
+                        self.session.update(&mut self.cx, |view, cx| {
+                            if view.chosen_name().is_none() {
+                                view.rename(name.clone(), cx);
+                            }
+                        });
                         std::thread::sleep(std::time::Duration::from_millis(20));
                         self.cx.run_until_parked();
                     }
@@ -2394,7 +2401,11 @@ done"#;
                 // Asked once the first is cancelled, the second still pending.
                 agent.write("once", "");
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while agent.session.read_with(&agent.cx, |view, _| view.title()) != "first" {
+                while agent
+                    .session
+                    .read_with(&agent.cx, |view, _| view.switches_pending())
+                    != 1
+                {
                     assert!(std::time::Instant::now() < deadline, "no answer");
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     agent.cx.run_until_parked();

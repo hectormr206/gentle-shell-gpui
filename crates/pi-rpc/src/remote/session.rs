@@ -52,7 +52,7 @@ impl std::error::Error for RequestTooLarge {}
 const AGENT_STOPPED: &str = "the session's agent stopped";
 
 /// Why nothing goes to the session now. Its server can be this computer's own.
-const NOT_CONNECTED: &str = "this session is not connected right now";
+pub const NOT_CONNECTED: &str = "this session is not connected right now";
 
 /// How many items a tab can have queued: many UI updates' worth (an update
 /// applies what arrived within a time budget), so a long turn's burst of

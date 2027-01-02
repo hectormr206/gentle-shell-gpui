@@ -6,7 +6,7 @@
 //! session and while the machine is away; removing one only forgets it
 //! here, as does removing its machine.
 //! Their right-click menu is a local workspace's, with what runs on that
-//! machine ([`space_menu`]); Badge… opens the local badge picker.
+//! machine ([`SpaceRow::entries`]); Badge… opens the local badge picker.
 //! They reorder within their machine (Move up / Move down, or a drag).
 //! One of the machine's sessions or shells dragged onto one of them lists
 //! there, and dragged onto the machine, in the machine's own list: that
@@ -15,7 +15,8 @@
 
 use super::super::badge::BadgeTarget;
 use super::super::badge::{Mark, workspace_avatar};
-use super::super::{AddMenu, AddMenuAction, SpaceMenuItem, deferred_item};
+use super::super::{AddMenu, AddMenuAction, SpaceMenuItem, SpaceRow, deferred_item};
+use super::SpaceEntry;
 use super::machines::ListedSession;
 use super::parts::{INDENT, ROW};
 use super::*;
@@ -25,7 +26,7 @@ use crate::features::remote::{
 };
 use crate::features::terminal::INITIAL_GRID;
 use crate::features::workspaces::{
-    Badge, MachineItem, SavedMachinePin, SavedMachineWorkspace, unique_name,
+    Badge, MachineItem, SavedMachineOrder, SavedMachinePin, SavedMachineWorkspace, unique_name,
 };
 use gentle_core::command_center::Site;
 use gentle_core::paths;
@@ -70,6 +71,7 @@ pub(in super::super) struct MachineSpaces {
     pub list: Vec<SavedMachineWorkspace>,
     /// Where the machines' sessions and shells were dragged.
     pub pins: Vec<SavedMachinePin>,
+    pub orders: Vec<SavedMachineOrder>,
     /// The machines folded: only their own row shows.
     pub folded: std::collections::BTreeSet<String>,
     rename: Option<Rename>,
@@ -126,11 +128,13 @@ impl MachineSpaces {
     pub fn restored(
         list: Vec<SavedMachineWorkspace>,
         pins: Vec<SavedMachinePin>,
+        orders: Vec<SavedMachineOrder>,
         folded: Vec<String>,
     ) -> Self {
         Self {
             list,
             pins,
+            orders,
             folded: folded.into_iter().collect(),
             ..Self::default()
         }
@@ -197,11 +201,50 @@ impl MachineSpaces {
     /// Forget the workspaces, pins and fold of every machine `gone` says was
     /// forgotten.
     pub fn forget_machines(&mut self, gone: impl Fn(&str) -> bool) -> bool {
-        let before = (self.list.len(), self.pins.len(), self.folded.len());
+        let before = (
+            self.list.len(),
+            self.pins.len(),
+            self.orders.len(),
+            self.folded.len(),
+        );
         self.list.retain(|space| !gone(&space.machine));
         self.pins.retain(|pin| !gone(&pin.machine));
+        self.orders.retain(|order| !gone(&order.machine));
         self.folded.retain(|machine| !gone(machine));
-        (self.list.len(), self.pins.len(), self.folded.len()) != before
+        (
+            self.list.len(),
+            self.pins.len(),
+            self.orders.len(),
+            self.folded.len(),
+        ) != before
+    }
+
+    /// The order given by hand to `machine`'s list `container`.
+    pub fn order_of(&self, machine: &str, container: &str) -> &[MachineItem] {
+        self.orders
+            .iter()
+            .find(|order| order.machine == machine && order.container == container)
+            .map_or(&[], |order| order.items.as_slice())
+    }
+
+    /// Keep `items`, rows of `machine`'s list `container`, in this order.
+    /// Rows of that list not among them keep theirs.
+    pub fn set_order(&mut self, machine: &str, container: &str, items: Vec<MachineItem>) {
+        match self
+            .orders
+            .iter_mut()
+            .find(|order| order.machine == machine && order.container == container)
+        {
+            Some(order) => {
+                order.items.retain(|item| !items.contains(item));
+                order.items.extend(items);
+            }
+            None => self.orders.push(SavedMachineOrder {
+                machine: machine.to_owned(),
+                container: container.to_owned(),
+                items,
+            }),
+        }
     }
 
     /// Pin `machine`'s `item` where it was dropped: `onto`, a row's machine
@@ -268,15 +311,24 @@ impl MachineSpaces {
         sessions: Option<&[&str]>,
         terminals: Option<&[&str]>,
     ) -> bool {
-        let before = self.pins.len();
-        self.pins.retain(|pin| {
-            let (listed, id) = match &pin.item {
+        let listed = |item: &MachineItem| {
+            let (listed, id) = match item {
                 MachineItem::Session(id) => (sessions, id),
                 MachineItem::Terminal(id) => (terminals, id),
             };
-            pin.machine != machine || listed.is_none_or(|listed| listed.contains(&id.as_str()))
-        });
-        self.pins.len() != before
+            listed.is_none_or(|listed| listed.contains(&id.as_str()))
+        };
+        let before = self.pins.len();
+        self.pins
+            .retain(|pin| pin.machine != machine || listed(&pin.item));
+        let mut changed = self.pins.len() != before;
+        for order in self.orders.iter_mut().filter(|o| o.machine == machine) {
+            let before = order.items.len();
+            order.items.retain(listed);
+            changed |= order.items.len() != before;
+        }
+        self.orders.retain(|order| !order.items.is_empty());
+        changed
     }
 
     /// One of `machine`'s workspaces is named so that `found` matches it.
@@ -392,27 +444,6 @@ impl MachineSpaces {
     }
 }
 
-/// The items of a machine workspace's right-click menu, in order (`None`: a
-/// separator): a local workspace's, but Project group… (local groups) and
-/// New canvas tab and New tower tab (they run on this computer); Move up /
-/// Move down after Badge…; New terminal tab only with `terminals`.
-pub(super) fn space_menu(terminals: bool) -> Vec<Option<SpaceMenuItem>> {
-    use SpaceMenuItem::*;
-    let mut items = vec![
-        Some(Rename),
-        Some(Badge),
-        Some(MoveUp),
-        Some(MoveDown),
-        None,
-        Some(NewAgentTab),
-    ];
-    if terminals {
-        items.push(Some(NewTerminalTab));
-    }
-    items.extend([None, Some(NewWorkspace), None, Some(Delete)]);
-    items
-}
-
 /// The machine whose key is `fingerprint`, while it is in the list.
 fn listed_machine<'a>(fingerprint: &str, cx: &'a App) -> Option<&'a remote::Machine> {
     remote::get(cx)?
@@ -490,7 +521,7 @@ impl Workspace {
     /// A folder picked on `machine` as a workspace: a new one starts an
     /// agent there, as opening a folder as a workspace here does; one
     /// already added only unfolds.
-    pub(super) fn picked_machine_space(
+    pub(in super::super) fn picked_machine_space(
         &mut self,
         machine: &str,
         root: &str,
@@ -542,6 +573,12 @@ impl Workspace {
         let mut changed = self
             .machine_spaces
             .forget_machines(|machine| state.forgot_machine(machine));
+        let folded = self.remote_closed.len();
+        self.remote_closed.retain(|key| {
+            let machine = key.split('\u{1}').next().unwrap_or_default();
+            !state.forgot_machine(machine)
+        });
+        changed |= folded != self.remote_closed.len();
         let open: Vec<(&str, &str)> = self
             .panes
             .values()
@@ -561,7 +598,7 @@ impl Workspace {
                 }
             }
         }
-        if !self.machine_spaces.pins.is_empty() {
+        if !self.machine_spaces.pins.is_empty() || !self.machine_spaces.orders.is_empty() {
             for machine in state.machines() {
                 let fingerprint = machine.saved.fingerprint.as_str();
                 // A session closed with undo is hidden, not gone: it may
@@ -647,6 +684,81 @@ impl Workspace {
             self.schedule_save(cx);
             cx.notify();
         }
+    }
+
+    /// `row`, `machine`'s row of `item`, taking another row of its list
+    /// dropped on it: that one takes its place.
+    pub(super) fn machine_row_drop(
+        row: Stateful<Div>,
+        machine: &str,
+        item: MachineItem,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let over = machine.to_owned();
+        let machine = over.clone();
+        row.drag_over::<MachineItemDrag>(move |style, drag, _, _| {
+            if drag.machine == over {
+                style.bg(ui::petal().opacity(0.18))
+            } else {
+                style
+            }
+        })
+        .on_drop(cx.listener(move |this, drag: &MachineItemDrag, _, cx| {
+            if drag.machine == machine {
+                this.drop_on_row(&machine, &drag.item, &item, cx);
+            }
+        }))
+    }
+
+    /// `sessions` of `machine`'s list `container` in the order given by
+    /// hand; unless searching, which shows only some, each can be moved.
+    pub(super) fn ordered_sessions(
+        &self,
+        machine: &str,
+        container: &str,
+        sessions: Vec<ListedSession>,
+        searching: bool,
+    ) -> Vec<ListedSession> {
+        let item = |session: &ListedSession| MachineItem::Session(session.id.clone());
+        let order = self.machine_spaces.order_of(machine, container);
+        let sessions = machines::manual_order(sessions, item, order);
+        if !searching {
+            self.place_rows(machine, container, sessions.iter().map(item).collect());
+        }
+        sessions
+    }
+
+    /// The shells of `machine`'s list `container`, those open here and those
+    /// open nowhere, each in the order given by hand.
+    fn ordered_shells(
+        &self,
+        machine: &str,
+        container: &str,
+        open: Vec<(PaneId, SharedString)>,
+        detached: Vec<TerminalInfo>,
+        searching: bool,
+        cx: &App,
+    ) -> (Vec<(PaneId, SharedString)>, Vec<TerminalInfo>) {
+        let order = self.machine_spaces.order_of(machine, container);
+        let open_item = |(pane, _): &(PaneId, SharedString)| {
+            MachineItem::Terminal(
+                self.relay_terminal(*pane, cx)
+                    .and_then(|(_, terminal)| Some(terminal.relay_terminal()?.1.to_owned()))
+                    .unwrap_or_default(),
+            )
+        };
+        let detached_item = |info: &TerminalInfo| MachineItem::Terminal(info.terminal.clone());
+        let open = machines::manual_order(open, open_item, order);
+        let detached = machines::manual_order(detached, detached_item, order);
+        if !searching {
+            self.place_rows(machine, container, open.iter().map(open_item).collect());
+            self.place_rows(
+                machine,
+                container,
+                detached.iter().map(detached_item).collect(),
+            );
+        }
+        (open, detached)
     }
 
     /// `row`, `machine`'s session or shell `item` titled `label`, dragged
@@ -947,7 +1059,7 @@ impl Workspace {
     /// counts its agent and terminal tabs), while folded its sessions' most
     /// urgent state, and while its machine is connected a `+` that opens its menu
     /// ([`Self::open_machine_space_add_menu`]). A click folds it; a right
-    /// click opens its menu ([`space_menu`]). Its sessions, then its shells,
+    /// click opens its menu ([`SpaceRow::entries`]). Its sessions, then its shells,
     /// follow, unless folded (`open`); with none (`bare`), a line says so.
     #[allow(clippy::too_many_arguments)]
     fn machine_space_row(
@@ -978,6 +1090,50 @@ impl Workspace {
         let tone = tone.filter(|_| !open);
         let indicator = super::tone_status(tone, cx.reduce_motion());
         let (machine, root) = (space.machine.clone(), space.root.clone());
+        let container = format!("w:{root}");
+        // What a local workspace's header dot says, of the rows under it.
+        let dot = {
+            let tones = || inside.sessions.iter().filter_map(|s| s.status.as_ref());
+            let shells = || {
+                inside
+                    .open
+                    .iter()
+                    .filter_map(|(pane, _)| self.panes.get(pane))
+            };
+            SpaceEntry {
+                index: 0,
+                name: SharedString::default(),
+                mark: Mark::machine(&space),
+                current: false,
+                activity: crate::features::palette::Activity {
+                    working: tones()
+                        .filter(|s| s.tone == machines::Tone::Working)
+                        .count()
+                        + shells().filter(|pane| pane.running).count(),
+                    needs_you: tones()
+                        .filter(|s| s.tone == machines::Tone::Waiting)
+                        .count()
+                        + shells().filter(|pane| pane.needs_you).count(),
+                    // As on its row: over a quiet or sleeping one only.
+                    done: inside
+                        .sessions
+                        .iter()
+                        .filter(|s| {
+                            matches!(
+                                s.status.as_ref().map(|status| status.tone),
+                                None | Some(machines::Tone::Asleep | machines::Tone::Quiet)
+                            ) && self.finished_unseen(self.remote_session_pane(
+                                &space.machine,
+                                &s.id,
+                                cx,
+                            ))
+                        })
+                        .count(),
+                },
+                tabs: 0,
+            }
+            .dot(cx)
+        };
         let row = h_flex()
             .id(SharedString::from(format!("machine-workspace-{ix}-{w}")))
             .role(Role::Button)
@@ -1046,6 +1202,18 @@ impl Workspace {
                     )
                 }
             })
+            // Folded, the upstream indicator below says it; the dot covers what
+            // it doesn't: an unfolded workspace, and its shells.
+            .when_some(dot.filter(|_| indicator.is_none()), |d, (color, _)| {
+                d.child(
+                    div()
+                        .debug_selector(move || format!("machine-workspace-dot-{ix}-{w}"))
+                        .size(rems(6. / 16.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(color),
+                )
+            })
             .children(indicator.map(|indicator| {
                 indicator.debug_selector(move || format!("machine-workspace-status-{ix}-{w}"))
             }))
@@ -1058,49 +1226,8 @@ impl Workspace {
                     .child(inside.len().to_string()),
             )
             .when(connected, |d| {
-                let new_label = language::text(cx, "workspace.sidebar.new_agent_or_terminal");
-                let tip = new_label.clone();
-                let menu_open = self.menu_open(ADD_MENU)
-                    && self.machine_spaces.add_menu.as_ref()
-                        == Some(&(machine.clone(), root.clone()));
-                let (machine, root) = (machine.clone(), root.clone());
-                d.child(
-                    h_flex()
-                        .id(SharedString::from(format!(
-                            "machine-workspace-new-session-{ix}-{w}"
-                        )))
-                        .role(Role::Button)
-                        .aria_label(new_label)
-                        .aria_expanded(menu_open)
-                        .debug_selector(move || format!("machine-workspace-new-session-{ix}-{w}"))
-                        .flex_none()
-                        .size(rems(22. / 16.))
-                        .justify_center()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover(|d| d.bg(ui::surface_hover()))
-                        .when(!self.popups_open(), |d| {
-                            d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        })
-                        // As a local workspace's +: the menu opens on the
-                        // mouse down; a screen reader's click presses it.
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.open_machine_space_add_menu(
-                                    &machine,
-                                    &root,
-                                    event.position,
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        )
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(Icon::new(IconName::Plus).xsmall().text_color(ui::muted()))
-                        .test_support(),
-                )
+                let id = format!("machine-workspace-new-session-{ix}-{w}");
+                d.child(self.machine_plus(id, &machine, &root, None, cx))
             })
             .on_drag(
                 MachineSpaceDrag {
@@ -1144,6 +1271,17 @@ impl Workspace {
                 open: open_shells,
                 detached,
             } = inside;
+            let searching = self.searching(cx);
+            let sessions =
+                self.ordered_sessions(&saved.fingerprint, &container, sessions, searching);
+            let (open_shells, detached) = self.ordered_shells(
+                &saved.fingerprint,
+                &container,
+                open_shells,
+                detached,
+                searching,
+                cx,
+            );
             for (n, session) in sessions.into_iter().enumerate() {
                 let at = session.at(saved);
                 guide = guide.child(self.remote_session_row(
@@ -1173,15 +1311,72 @@ impl Workspace {
         v_flex().gap_px().child(row).child(guide).into_any_element()
     }
 
+    /// The `+` at the end of a machine workspace's row, or of a folder's
+    /// (`among`: the ids of the sessions the folder lists): a click opens its
+    /// menu ([`Self::open_machine_space_add_menu`]). `id` names it for tests.
+    pub(super) fn machine_plus(
+        &self,
+        id: String,
+        machine: &str,
+        root: &str,
+        among: Option<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let new_label = language::text(cx, "workspace.sidebar.new_agent_or_terminal");
+        let tip = new_label.clone();
+        let menu_open = self.menu_open(ADD_MENU)
+            && self.machine_spaces.add_menu.as_ref()
+                == Some(&(machine.to_owned(), root.to_owned()));
+        let (machine, root) = (machine.to_owned(), root.to_owned());
+        let selector = id.clone();
+        h_flex()
+            .id(SharedString::from(id))
+            .role(Role::Button)
+            .aria_label(new_label)
+            .aria_expanded(menu_open)
+            .debug_selector(move || selector.clone())
+            .flex_none()
+            .size(rems(22. / 16.))
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|d| d.bg(ui::surface_hover()))
+            .when(!self.popups_open(), |d| {
+                d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
+            // As a local workspace's +: the menu opens on the
+            // mouse down; a screen reader's click presses it.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_machine_space_add_menu(
+                        &machine,
+                        &root,
+                        among.as_deref(),
+                        event.position,
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(Icon::new(IconName::Plus).xsmall().text_color(ui::muted()))
+            .test_support()
+            .into_any_element()
+    }
+
     /// The `+` menu of the machine workspace at `root` on `machine`, a
     /// local workspace's: New agent starts a session in its folder there;
     /// New terminal, offered while the machine offers terminals, opens one
     /// there in that folder; Continue last session attaches to the latest
-    /// session listed under it, and is greyed while none is.
+    /// session listed under it (`among`: the one of those ids, for a folder
+    /// no workspace holds), and is greyed while none is.
     fn open_machine_space_add_menu(
         &mut self,
         machine: &str,
         root: &str,
+        among: Option<&[String]>,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1206,12 +1401,12 @@ impl Workspace {
                 this.open_relay_terminal(&terminal_at.0, start, None, window, cx);
             })
         });
-        let resume =
-            self.last_machine_space_session(machine, root, cx)
-                .map(|at| -> AddMenuAction {
-                    let open = remote::OpenSession(at);
-                    Rc::new(move |this, window, cx| this.on_open_remote_session(&open, window, cx))
-                });
+        let resume = self
+            .last_machine_space_session(machine, root, among, cx)
+            .map(|at| -> AddMenuAction {
+                let open = remote::OpenSession(at);
+                Rc::new(move |this, window, cx| this.on_open_remote_session(&open, window, cx))
+            });
         let actions = AddMenu {
             agent,
             terminal,
@@ -1222,41 +1417,57 @@ impl Workspace {
     }
 
     /// Of `machine`'s sessions listed under its workspace at `root`, the
-    /// one whose activity began last; without times, the last listed.
+    /// one whose activity began last; without times, the last listed. For a
+    /// folder no workspace holds, of the sessions `among` names instead.
     fn last_machine_space_session(
         &self,
         machine: &str,
         root: &str,
+        among: Option<&[String]>,
         cx: &App,
     ) -> Option<SessionRef> {
         let entry = remote::get(cx)?
             .machines()
             .iter()
             .find(|entry| entry.saved.fingerprint == machine)?;
-        let spaces: Vec<SavedMachineWorkspace> = self
-            .machine_spaces
-            .list
-            .iter()
-            .filter(|space| space.machine == machine)
-            .cloned()
-            .collect();
-        let here = Placement::Workspace(spaces.iter().position(|space| space.root == root)?);
-        let sessions: Vec<ListedSession> = entry
-            .sessions
-            .iter()
-            .map(|info| ListedSession {
-                id: info.id.clone(),
-                title: info.title.clone(),
-                status: None,
-                cwd: info.cwd.clone(),
-            })
-            .collect();
-        let placed = self.place_in_machine_spaces(machine, &spaces, &sessions, cx);
+        let held: Vec<bool> = match among {
+            Some(ids) => entry
+                .sessions
+                .iter()
+                .map(|info| ids.contains(&info.id))
+                .collect(),
+            None => {
+                let spaces: Vec<SavedMachineWorkspace> = self
+                    .machine_spaces
+                    .list
+                    .iter()
+                    .filter(|space| space.machine == machine)
+                    .cloned()
+                    .collect();
+                let here =
+                    Placement::Workspace(spaces.iter().position(|space| space.root == root)?);
+                let sessions: Vec<ListedSession> = entry
+                    .sessions
+                    .iter()
+                    .map(|info| ListedSession {
+                        id: info.id.clone(),
+                        title: info.title.clone(),
+                        status: None,
+                        cwd: info.cwd.clone(),
+                    })
+                    .collect();
+                let placed = self.place_in_machine_spaces(machine, &spaces, &sessions, cx);
+                placed
+                    .into_iter()
+                    .map(|placement| placement == here)
+                    .collect()
+            }
+        };
         let (_, info) = entry
             .sessions
             .iter()
-            .zip(placed)
-            .filter(|(_, placement)| *placement == here)
+            .zip(held)
+            .filter(|(_, held)| *held)
             .map(|(info, _)| info)
             .enumerate()
             .max_by_key(|(n, info)| (info.since, *n))?;
@@ -1269,7 +1480,7 @@ impl Workspace {
     }
 
     /// The right-click menu of the machine workspace at `root` on
-    /// `machine` ([`space_menu`]), with a local workspace's labels and
+    /// `machine` ([`SpaceRow::entries`]), with a local workspace's labels and
     /// icons. New agent tab and New terminal tab start one on that machine
     /// in its folder; New workspace picks a folder there. While the machine
     /// is away those are greyed, as are Move up / Move down at either end.
@@ -1320,16 +1531,11 @@ impl Workspace {
                 }),
                 SpaceMenuItem::MoveUp | SpaceMenuItem::MoveDown => {
                     let down = item == SpaceMenuItem::MoveDown;
-                    if !(if down { can_down } else { can_up }) {
-                        return None;
-                    }
                     Rc::new(move |this, _, cx| this.step_machine_space(&machine, &root, down, cx))
                 }
                 SpaceMenuItem::Delete => {
                     Rc::new(move |this, _, cx| this.remove_machine_space(&machine, &root, cx))
                 }
-                // What starts something on the machine waits for it.
-                _ if !connected => return None,
                 SpaceMenuItem::NewAgentTab => {
                     Rc::new(move |_, window, cx| start_agent(&machine, &root, window, cx))
                 }
@@ -1345,8 +1551,10 @@ impl Workspace {
                 SpaceMenuItem::NewWorkspace => Rc::new(move |this, window, cx| {
                     this.pick_machine_space(machine.clone(), name.clone(), window, cx)
                 }),
-                // Not in a machine workspace's menu.
-                _ => return None,
+                // Not offered on a machine workspace.
+                SpaceMenuItem::ProjectGroup
+                | SpaceMenuItem::NewCanvasTab
+                | SpaceMenuItem::NewTowerTab => return None,
             };
             Some(action)
         };
@@ -1355,10 +1563,19 @@ impl Workspace {
             position,
             move |mut menu, window, cx| {
                 menu = menu.min_w(rems(220. / 16.).to_pixels(window.rem_size()));
-                for item in space_menu(terminals) {
-                    menu = match item {
+                let row = SpaceRow::Machine {
+                    terminals,
+                    connected,
+                    can_up,
+                    can_down,
+                };
+                for entry in row.entries() {
+                    menu = match entry {
                         None => menu.separator(),
-                        Some(item) => menu.item(deferred_item(item.item(cx), &weak, action(item))),
+                        Some((item, enabled)) => {
+                            let action = enabled.then(|| action(item)).flatten();
+                            menu.item(deferred_item(item.item(cx), &weak, action))
+                        }
                     };
                 }
                 menu
@@ -1681,6 +1898,21 @@ mod list_tests {
     /// dropped on its machine, pinned to its own list; dropped again, the
     /// pin moves. A workspace pin wins over the row's folder.
     #[test]
+    fn a_saved_order_drops_ended_rows_and_a_forgotten_machines() {
+        let mut spaces = MachineSpaces::default();
+        spaces.set_order("box", "f:/a", vec![session("b"), session("gone")]);
+        spaces.set_order("box", "w:/a", vec![terminal("t")]);
+        spaces.set_order("other", "f:/a", vec![session("b")]);
+        // Unknown lists forget nothing.
+        assert!(!spaces.prune("box", None, None));
+        assert!(spaces.prune("box", Some(&["b"]), Some(&[])));
+        assert_eq!(spaces.order_of("box", "f:/a"), [session("b")]);
+        assert!(spaces.order_of("box", "w:/a").is_empty());
+        assert!(spaces.forget_machines(|machine| machine == "other"));
+        assert!(spaces.order_of("other", "f:/a").is_empty());
+    }
+
+    #[test]
     fn dropping_a_row_pins_it_where_it_was_dropped() {
         let mut spaces = MachineSpaces::default();
         spaces.add("wsl", "/srv/app");
@@ -1941,11 +2173,18 @@ mod tests {
     /// Click the `+` of `box`'s first workspace: its menu opens, and these
     /// `keys` pick in it.
     fn pick_from_plus(workspace: &Entity<Workspace>, keys: &str, cx: &mut VisualTestContext) {
+        pick_from_plus_at(workspace, "machine-workspace-new-session-0-0", keys, cx);
+    }
+
+    /// [`pick_from_plus`], of the `+` that `selector` names.
+    fn pick_from_plus_at(
+        workspace: &Entity<Workspace>,
+        selector: &'static str,
+        keys: &str,
+        cx: &mut VisualTestContext,
+    ) {
         draw(cx);
-        let plus = cx
-            .debug_bounds("machine-workspace-new-session-0-0")
-            .unwrap()
-            .center();
+        let plus = cx.debug_bounds(selector).unwrap().center();
         cx.simulate_click(plus, gpui_kit::Modifiers::none());
         draw(cx);
         assert!(
@@ -2118,6 +2357,98 @@ mod tests {
         assert!(before.iter().all(|message| message["type"] != "attach"));
     }
 
+    /// A folder of a machine, grouped by where its sessions run, gets the
+    /// `+` a workspace has, with the same menu: New agent in that folder,
+    /// New terminal, and Continue last session, the latest one of that
+    /// folder only.
+    #[gpui_kit::test]
+    fn a_folder_group_plus_opens_new_agent_new_terminal_and_continue(cx: &mut TestAppContext) {
+        let sessions = vec![
+            started("older", "/srv/app", 10),
+            started("newer", "/srv/app", 20),
+            started("elsewhere", "/srv/other", 30),
+        ];
+        let (workspace, mut cx, _saved, _scratch, received) =
+            served_with(cx, "group-menu", sessions, true);
+        let group = "machine-folder-new-session-0-0";
+        // First: New agent.
+        pick_from_plus_at(&workspace, group, "down enter", &mut cx);
+        let (open, _) = sent(&received, "open");
+        assert_eq!(open["cwd"], "/srv/app");
+        // Third, after New terminal: Continue last session.
+        pick_from_plus_at(&workspace, group, "down down down enter", &mut cx);
+        let (attach, before) = sent(&received, "attach");
+        assert_eq!(attach["session"], "newer");
+        assert!(before.iter().all(|message| message["type"] != "open"));
+    }
+
+    /// New terminal in a folder group's `+` opens a shell on that machine
+    /// in the group's folder.
+    #[gpui_kit::test]
+    fn a_folder_groups_new_terminal_opens_a_shell_in_its_folder(cx: &mut TestAppContext) {
+        use remote::TestTerminalConnections;
+
+        cx.executor().allow_parking();
+        let sessions = vec![started("inside", "/srv/app", 10)];
+        let (workspace, mut cx, _saved, _scratch, _received) =
+            served_with(cx, "group-terminal", sessions, true);
+        let mut hello = pi_rpc::remote::plain::hello();
+        hello["terminalSessions"] = true.into();
+        let (desktop, relay) = relay_pair();
+        cx.update(|_, cx| {
+            let mut queue = TestTerminalConnections::default();
+            queue.0.push_back((desktop, hello));
+            cx.set_global(queue);
+        });
+        // Second: New terminal.
+        pick_from_plus_at(
+            &workspace,
+            "machine-folder-new-session-0-0",
+            "down down enter",
+            &mut cx,
+        );
+        let open = next_record(&mut cx, &relay);
+        assert_eq!(open["type"], "terminal_open");
+        assert_eq!(open["cwd"], "/srv/app");
+    }
+
+    /// While its machine offers no terminals, a folder group's `+` has no
+    /// New terminal: its second item is Continue last session.
+    #[gpui_kit::test]
+    fn a_folder_group_plus_without_terminals_skips_new_terminal(cx: &mut TestAppContext) {
+        let sessions = vec![started("inside", "/srv/app", 10)];
+        let (workspace, mut cx, _saved, _scratch, received) =
+            served(cx, "group-no-terminal", sessions);
+        pick_from_plus_at(
+            &workspace,
+            "machine-folder-new-session-0-0",
+            "down down enter",
+            &mut cx,
+        );
+        let (attach, before) = sent(&received, "attach");
+        assert_eq!(attach["session"], "inside");
+        assert!(before.iter().all(|message| message["type"] != "open"));
+    }
+
+    /// A folder a machine workspace holds is one row with one `+`: its
+    /// sessions list under the workspace, with no group of the same folder.
+    #[gpui_kit::test]
+    fn a_folder_with_a_workspace_has_no_second_plus(cx: &mut TestAppContext) {
+        let sessions = vec![started("inside", "/srv/app", 10)];
+        let (workspace, mut cx, saved, _scratch, _received) = served(cx, "group-once", sessions);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+            })
+        });
+        draw(&mut cx);
+        assert!(
+            cx.debug_bounds("machine-workspace-new-session-0-0")
+                .is_some()
+        );
+        assert!(cx.debug_bounds("machine-folder-new-session-0-0").is_none());
+    }
+
     /// A local workspace's `+` menu still offers New agent, New terminal
     /// and Continue last session, in that order: its second item opens a
     /// terminal tab in that workspace.
@@ -2214,8 +2545,22 @@ mod tests {
     /// while the machine offers terminals); New workspace; Delete.
     #[test]
     fn the_right_click_menu_matches_a_local_workspaces() {
-        use super::super::super::SpaceMenuItem::*;
+        use super::super::super::{SpaceMenuItem::*, SpaceRow};
 
+        let lines = |row: SpaceRow| -> Vec<_> {
+            row.entries()
+                .into_iter()
+                .map(|entry| entry.map(|(item, _)| item))
+                .collect()
+        };
+        let machine = |terminals| {
+            lines(SpaceRow::Machine {
+                terminals,
+                connected: true,
+                can_up: true,
+                can_down: true,
+            })
+        };
         let with = [
             Some(Rename),
             Some(Badge),
@@ -2229,12 +2574,34 @@ mod tests {
             None,
             Some(Delete),
         ];
-        assert_eq!(super::space_menu(true), with);
+        assert_eq!(machine(true), with);
         let without: Vec<_> = with
             .into_iter()
             .filter(|item| *item != Some(NewTerminalTab))
             .collect();
-        assert_eq!(super::space_menu(false), without);
+        assert_eq!(machine(false), without);
+        // A local workspace's own lines, unchanged.
+        let local = lines(SpaceRow::Local {
+            project_group: true,
+            can_delete: false,
+        });
+        assert_eq!(
+            local,
+            [
+                Some(Rename),
+                Some(ProjectGroup),
+                Some(Badge),
+                None,
+                Some(NewAgentTab),
+                Some(NewTerminalTab),
+                Some(NewCanvasTab),
+                Some(NewTowerTab),
+                None,
+                Some(NewWorkspace),
+                None,
+                Some(Delete),
+            ]
+        );
     }
 
     /// While its machine is away, the items that start something there
@@ -3323,6 +3690,7 @@ mod tests {
                 ws.machine_spaces = super::MachineSpaces::restored(
                     state.machine_workspaces,
                     state.machine_pins,
+                    state.machine_orders,
                     state.folded_machines,
                 );
             })
@@ -3827,5 +4195,1571 @@ mod tests {
                 "broken pipe"
             );
         });
+    }
+
+    use gpui_kit::component::WindowExt as _;
+
+    // ── Session rows: rename, menu and close, as a local agent's row ─────
+
+    /// Two sessions of one folder of `box`, so a row the first click moves
+    /// has a neighbour that could take the second.
+    fn two_sessions() -> Vec<SessionInfo> {
+        ["first", "second"]
+            .map(|id| SessionInfo {
+                activity: Some(pi_rpc::remote::relay::Activity::Idle),
+                ..listed(id, Some("/srv/x"))
+            })
+            .into()
+    }
+
+    const SECOND: &str = "sidebar-remote-session-0-0-1";
+
+    fn center(
+        cx: &mut VisualTestContext,
+        selector: &'static str,
+    ) -> gpui_kit::Point<gpui_kit::Pixels> {
+        cx.debug_bounds(selector).expect(selector).center()
+    }
+
+    /// Press and release `button` at `position`, as click `click_count`.
+    fn press(
+        cx: &mut VisualTestContext,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        button: gpui_kit::MouseButton,
+        click_count: usize,
+    ) {
+        cx.simulate_event(gpui_kit::MouseDownEvent {
+            button,
+            position,
+            modifiers: gpui_kit::Modifiers::none(),
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui_kit::MouseUpEvent {
+            button,
+            position,
+            modifiers: gpui_kit::Modifiers::none(),
+            click_count,
+        });
+        draw(cx);
+    }
+
+    /// Both clicks of a double click on `selector`, at the same place: the
+    /// first may move the rows.
+    fn double_click(cx: &mut VisualTestContext, selector: &'static str) {
+        let position = center(cx, selector);
+        press(cx, position, gpui_kit::MouseButton::Left, 1);
+        press(cx, position, gpui_kit::MouseButton::Left, 2);
+    }
+
+    /// The session the tab being renamed follows.
+    fn renaming(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
+        workspace.read_with(cx, |ws, cx| {
+            let pane = ws.renaming.as_ref()?.pane;
+            let session = ws.panes.get(&pane)?.session.as_ref()?.read(cx);
+            Some(session.remote_session()?.session.clone())
+        })
+    }
+
+    /// The remote sessions the workspace's tabs follow.
+    fn followed(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        workspace.read_with(cx, |ws, cx| {
+            ws.spaces[0]
+                .tabs
+                .iter()
+                .flat_map(|tab| tab.leaves())
+                .filter_map(|pane| ws.panes.get(&pane)?.session.as_ref())
+                .filter_map(|view| Some(view.read(cx).remote_session()?.session.clone()))
+                .collect()
+        })
+    }
+
+    fn type_name(cx: &mut VisualTestContext, name: &str) {
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_input(name);
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+    }
+
+    fn session_at(saved: &SavedMachine, id: &str) -> remote::SessionRef {
+        remote::SessionRef {
+            machine: saved.fingerprint.clone(),
+            machine_name: saved.name.clone(),
+            session: id.into(),
+            title: id.into(),
+        }
+    }
+
+    /// Open `id` of `box` as a tab, its agent's connection played by the
+    /// test: what the tab sends arrives on the receiver.
+    fn open_played(
+        workspace: &Entity<Workspace>,
+        saved: &SavedMachine,
+        id: &str,
+        cx: &mut VisualTestContext,
+    ) -> (
+        std::sync::mpsc::Receiver<serde_json::Value>,
+        std::sync::Arc<pi_rpc::remote::RemoteSession>,
+    ) {
+        use std::io::BufRead as _;
+
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection =
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Unix(ours), "box".into())
+                .unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(message) = serde_json::from_str(&line) {
+                    let _ = sent.send(message);
+                }
+            }
+        });
+        let (session, _items) = pi_rpc::remote::RemoteSession::new(id);
+        session.attach(std::sync::Arc::new(connection));
+        let at = session_at(saved, id);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&remote::OpenSession(at), window, cx);
+                let pane = ws.focused_pane().unwrap();
+                let view = ws.panes[&pane].session.clone().unwrap();
+                view.update(cx, |view, _| view.attach_played(session.clone()));
+            })
+        });
+        draw(cx);
+        (received, session)
+    }
+
+    #[gpui_kit::test]
+    fn double_click_renames_an_open_remote_session(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, "rename-open", two_sessions());
+        let (agent, _session) = open_played(&workspace, &saved, "second", &mut cx);
+        double_click(&mut cx, SECOND);
+        assert_eq!(renaming(&workspace, &mut cx).as_deref(), Some("second"));
+        type_name(&mut cx, "Plan del sprint");
+
+        let (request, _) = loop {
+            let (request, before) = sent(&agent, "request");
+            if request["command"]["type"] == "set_session_name" {
+                break (request, before);
+            }
+        };
+        assert_eq!(request["command"]["name"], "Plan del sprint");
+        assert!(renaming(&workspace, &mut cx).is_none(), "Enter closes it");
+        workspace.read_with(&cx, |ws, cx| {
+            let tab = ws.spaces[0].tabs.len() - 1;
+            assert_eq!(
+                ws.all_tab_entries(0, cx)[tab].title,
+                "Plan del sprint · box"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn double_click_on_a_listed_session_opens_it_and_renames_it(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _box) =
+            served(cx, "rename-listed", two_sessions());
+        draw(&mut cx);
+        double_click(&mut cx, SECOND);
+        assert_eq!(followed(&workspace, &mut cx), ["second"]);
+        assert_eq!(renaming(&workspace, &mut cx).as_deref(), Some("second"));
+    }
+
+    #[gpui_kit::test]
+    fn a_single_click_on_a_session_only_opens_it(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _box) =
+            served(cx, "single-click", two_sessions());
+        draw(&mut cx);
+        let position = center(&mut cx, SECOND);
+        press(&mut cx, position, gpui_kit::MouseButton::Left, 1);
+        assert_eq!(followed(&workspace, &mut cx), ["second"]);
+        assert!(renaming(&workspace, &mut cx).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn right_click_on_a_listed_session_offers_rename(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _box) = served(cx, "menu-listed", two_sessions());
+        draw(&mut cx);
+        let position = center(&mut cx, SECOND);
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        // Pin, then Rename.
+        cx.simulate_keystrokes("down down enter");
+        draw(&mut cx);
+        assert_eq!(followed(&workspace, &mut cx), ["second"]);
+        assert_eq!(renaming(&workspace, &mut cx).as_deref(), Some("second"));
+    }
+
+    #[gpui_kit::test]
+    fn right_click_on_an_open_session_opens_its_tabs_menu(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, "menu-open", two_sessions());
+        let _agent = open_played(&workspace, &saved, "second", &mut cx);
+        let position = center(&mut cx, SECOND);
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        cx.simulate_keystrokes("down enter");
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert_eq!(ws.spaces[0].tabs.iter().filter(|tab| tab.pinned).count(), 1);
+        });
+    }
+
+    fn close_row(cx: &mut VisualTestContext, button: &'static str) {
+        let row = center(cx, SECOND);
+        cx.simulate_mouse_move(row, None, gpui_kit::Modifiers::none());
+        draw(cx);
+        let close = center(cx, button);
+        press(cx, close, gpui_kit::MouseButton::Left, 1);
+    }
+
+    fn working_sessions() -> Vec<SessionInfo> {
+        let mut sessions = two_sessions();
+        sessions[1].activity = Some(pi_rpc::remote::relay::Activity::Working);
+        sessions
+    }
+
+    #[gpui_kit::test]
+    fn closing_a_listed_working_session_asks_first(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, saved, _scratch, received) =
+            served(cx, "close-working", working_sessions());
+        draw(&mut cx);
+        close_row(&mut cx, "sidebar-close-remote-session-0-0-1");
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        let before = sent_until_now(&saved.fingerprint, &received, &mut cx);
+        assert!(before.iter().all(|m| m["type"] != "close"), "{before:?}");
+    }
+
+    #[gpui_kit::test]
+    fn closing_a_listed_idle_session_ends_it_at_once(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, saved, _scratch, received) =
+            served(cx, "close-idle", two_sessions());
+        draw(&mut cx);
+        close_row(&mut cx, "sidebar-close-remote-session-0-0-1");
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        let before = sent_until_now(&saved.fingerprint, &received, &mut cx);
+        assert!(
+            before
+                .iter()
+                .any(|m| m["type"] == "close" && m["session"] == "second"),
+            "{before:?}"
+        );
+    }
+
+    /// A server that offers no undo: its tab asks before closing, and so
+    /// does the row's × of a session open as a tab.
+    #[gpui_kit::test]
+    fn closing_an_open_session_from_its_row_closes_it_as_its_tab(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received) =
+            served(cx, "close-open", two_sessions());
+        let _agent = open_played(&workspace, &saved, "second", &mut cx);
+        close_row(&mut cx, "sidebar-close-tab-0-0");
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(followed(&workspace, &mut cx), ["second"]);
+        let before = sent_until_now(&saved.fingerprint, &received, &mut cx);
+        assert!(before.iter().all(|m| m["type"] != "close"), "{before:?}");
+    }
+
+    #[gpui_kit::test]
+    fn an_open_sessions_row_still_drags_onto_a_machine_workspace(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, "drag-open", two_sessions());
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/other", cx)
+            })
+        });
+        let _agent = open_played(&workspace, &saved, "second", &mut cx);
+        drag(&mut cx, SECOND, "machine-workspace-0-0");
+        assert!(cx.debug_bounds("sidebar-remote-session-0-w0-0").is_some());
+        assert!(cx.debug_bounds(SECOND).is_none(), "it left its folder");
+    }
+
+    /// Split with another pane focused, the tab lists under its workspace:
+    /// the session's row has no tab of its own, and its × closes only the
+    /// pane that follows it, as remembered for its tab.
+    #[gpui_kit::test]
+    fn closing_a_session_split_into_another_tab_closes_only_its_pane(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, "split", two_sessions());
+        let _agent = open_played(&workspace, &saved, "second", &mut cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let what = (
+                    crate::shared::pane::PaneKind::Terminal,
+                    std::env::temp_dir(),
+                );
+                ws.split(
+                    crate::shared::pane::SplitAxis::Horizontal,
+                    Some(what),
+                    false,
+                    window,
+                    cx,
+                );
+            })
+        });
+        cx.update(|_, cx| {
+            cx.set_global(super::super::super::remote_close::Choice(
+                gentle_core::remote_tab_close::RemoteTabClose::Leave,
+            ))
+        });
+        draw(&mut cx);
+        // The remembered answer applies, as closing its tab would.
+        close_row(&mut cx, "sidebar-close-remote-session-0-0-1");
+        draw(&mut cx);
+        assert!(followed(&workspace, &mut cx).is_empty());
+        workspace.read_with(&cx, |ws, _| {
+            assert_eq!(ws.spaces[0].tabs.last().unwrap().state.len(), 1);
+        });
+    }
+
+    // ── Terminals, split tabs and the keyboard ───────────────────────────
+
+    fn selector(name: String) -> &'static str {
+        name.leak()
+    }
+
+    #[gpui_kit::test]
+    fn an_open_split_session_row_shows_its_count_ring_bar_and_panes(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, "extras", two_sessions());
+        let _agent = open_played(&workspace, &saved, "second", &mut cx);
+        let id = cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let agent = ws.focused_pane().unwrap();
+                ws.split(
+                    crate::shared::pane::SplitAxis::Horizontal,
+                    Some((
+                        crate::shared::pane::PaneKind::Terminal,
+                        std::env::temp_dir(),
+                    )),
+                    false,
+                    window,
+                    cx,
+                );
+                ws.focus_pane(agent, window, cx);
+                crate::features::session::todo_style::set_test_tab_progress(true, cx);
+                let view = ws.panes[&agent].session.clone().unwrap();
+                view.update(cx, |view, cx| {
+                    let task = gentle_core::tools::TodoTask {
+                        title: "one".into(),
+                        status: "done".into(),
+                        note: None,
+                    };
+                    view.apply_todo(vec![task], cx);
+                });
+                ws.refresh_titles(cx);
+                cx.notify();
+                ws.spaces[0].tabs[ws.spaces[0].active].id
+            })
+        });
+        draw(&mut cx);
+        for name in [
+            format!("sidebar-tab-panes-{id}"),
+            format!("sidebar-tab-todo-{id}"),
+            format!("sidebar-tab-active-{id}"),
+            format!("sidebar-split-{id}-0"),
+            format!("sidebar-split-{id}-1"),
+        ] {
+            let name = selector(name);
+            assert!(cx.debug_bounds(name).is_some(), "no {name}");
+        }
+    }
+
+    fn browse(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        draw(cx);
+        cx.update(|window, cx| {
+            crate::features::workspace::sidebars::bind_keys(cx);
+            workspace.update(cx, |ws, cx| {
+                ws.on_browse_tabs(&crate::features::workspace::BrowseTabs, window, cx)
+            })
+        });
+        draw(cx);
+    }
+
+    fn two_folders() -> Vec<SessionInfo> {
+        vec![
+            listed("first", Some("/srv/a")),
+            listed("second", Some("/srv/b")),
+        ]
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_walks_machine_rows_and_opens_one(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _box) = served(cx, "keys", two_folders());
+        browse(&workspace, &mut cx);
+        cx.simulate_keystrokes("down enter");
+        draw(&mut cx);
+        assert_eq!(followed(&workspace, &mut cx), ["second"]);
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_skips_folded_rows(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, "keys-fold", two_folders());
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.remote_closed
+                    .insert(format!("{}\u{1}/srv/a", saved.fingerprint));
+                cx.notify();
+            })
+        });
+        browse(&workspace, &mut cx);
+        cx.simulate_keystrokes("enter");
+        draw(&mut cx);
+        assert_eq!(followed(&workspace, &mut cx), ["second"]);
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_skips_a_folded_machine(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, "keys-machine", two_folders());
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.fold_machines(std::slice::from_ref(&saved.fingerprint), true, cx)
+            })
+        });
+        browse(&workspace, &mut cx);
+        cx.simulate_keystrokes("down enter");
+        draw(&mut cx);
+        assert!(followed(&workspace, &mut cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_skips_rows_a_search_hides(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _box) = served(cx, "keys-search", two_folders());
+        cx.update(|window, cx| {
+            let search = workspace.read(cx).tab_search.clone();
+            search.update(cx, |state, cx| state.set_value("second", window, cx));
+        });
+        browse(&workspace, &mut cx);
+        cx.simulate_keystrokes("enter");
+        draw(&mut cx);
+        assert_eq!(followed(&workspace, &mut cx), ["second"]);
+    }
+
+    fn a_menu_is_open(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+        workspace.read_with(cx, |ws, _| ws.menu_open("tab-menu"))
+    }
+
+    #[gpui_kit::test]
+    fn a_listed_terminal_row_has_a_menu(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _box) =
+            served_with(cx, "shell-menu", Vec::new(), true);
+        cx.update(|_, cx| {
+            remote::set_terminal_list(
+                &saved.fingerprint,
+                vec![remote::TerminalInfo {
+                    terminal: "shell".into(),
+                    cwd: "/srv/x".into(),
+                }],
+                cx,
+            )
+        });
+        draw(&mut cx);
+        let position = center(&mut cx, "detached-relay-terminal");
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        assert!(a_menu_is_open(&workspace, &mut cx));
+    }
+
+    #[gpui_kit::test]
+    fn an_open_terminal_row_is_its_tabs_row(cx: &mut TestAppContext) {
+        use super::super::machines::launcher_tests::relay_pair;
+
+        cx.executor().allow_parking();
+        let (workspace, mut cx, saved, _scratch, _box) =
+            served_with(cx, "shell-tab", Vec::new(), true);
+        let (shell, _peer) = relay_pair();
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.show_relay_terminal(
+                    saved.fingerprint.clone(),
+                    "Relay shell".into(),
+                    remote::RelayTerminal::for_test(shell, "shell"),
+                    None,
+                    window,
+                    cx,
+                );
+            })
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("sidebar-machine-tab-0-0").is_some());
+        let position = center(&mut cx, "open-relay-terminal");
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        assert!(a_menu_is_open(&workspace, &mut cx));
+    }
+
+    #[gpui_kit::test]
+    fn right_click_renames_this_machines_detached_session(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, scratch, _box) = served(cx, "here-rename", Vec::new());
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let here =
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Unix(ours), "here".into())
+                .unwrap();
+        let sessions = vec![listed("mine", Some(&scratch.0.to_string_lossy()))];
+        cx.update(|_, cx| {
+            remote::serve_this_machine(here, sessions, cx);
+            workspace.update(cx, |ws, cx| {
+                ws.spaces[0].sidebar_expanded = true;
+                cx.notify();
+            })
+        });
+        draw(&mut cx);
+        let position = center(&mut cx, "sidebar-remote-session-here-mine");
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        // Pin, then Rename.
+        cx.simulate_keystrokes("down down enter");
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, cx| {
+            let pane = ws.renaming.as_ref().expect("no name field").pane;
+            let session = ws.panes[&pane].session.as_ref().unwrap().read(cx);
+            assert_eq!(session.served(), Some("mine"));
+        });
+    }
+
+    // ── Folder groups and the workspace header ───────────────────────────
+
+    #[gpui_kit::test]
+    fn folding_a_folder_group_is_saved(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, "fold-save", two_folders());
+        draw(&mut cx);
+        let folder = center(&mut cx, "machine-folder-0-0");
+        press(&mut cx, folder, gpui_kit::MouseButton::Left, 1);
+        workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(
+                ws.snapshot(cx).closed_machine_folders,
+                [format!("{}\u{1}/srv/a", saved.fingerprint)]
+            );
+        });
+    }
+
+    fn pick_add_as_workspace(
+        open: &'static str,
+        button: gpui_kit::MouseButton,
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, open, two_folders());
+        draw(&mut cx);
+        let row = center(&mut cx, "machine-folder-0-0");
+        cx.simulate_mouse_move(row, None, gpui_kit::Modifiers::none());
+        draw(&mut cx);
+        let at = center(&mut cx, open);
+        press(&mut cx, at, button, 1);
+        cx.simulate_keystrokes("down enter");
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert!(
+                ws.machine_spaces
+                    .find(&saved.fingerprint, "/srv/a")
+                    .is_some()
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn right_click_on_a_folder_group_adds_it_as_a_workspace(cx: &mut TestAppContext) {
+        pick_add_as_workspace("machine-folder-0-0", gpui_kit::MouseButton::Right, cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_groups_menu_button_adds_it_as_a_workspace(cx: &mut TestAppContext) {
+        pick_add_as_workspace("machine-folder-menu-0-0", gpui_kit::MouseButton::Left, cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_machine_workspace_header_shows_its_agents_activity(cx: &mut TestAppContext) {
+        let sessions = vec![
+            SessionInfo {
+                activity: Some(pi_rpc::remote::relay::Activity::Working),
+                ..listed("busy", Some("/srv/busy"))
+            },
+            listed("idle", Some("/srv/idle")),
+        ];
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, "dot", sessions);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/busy", cx);
+                ws.add_machine_space(&saved.fingerprint, "/srv/idle", cx);
+            })
+        });
+        draw(&mut cx);
+        assert!(cx.debug_bounds("machine-workspace-dot-0-0").is_some());
+        assert!(cx.debug_bounds("machine-workspace-dot-0-1").is_none());
+    }
+
+    // ── Selection and order, as local tab rows ───────────────────────────
+
+    fn modified(cx: &mut VisualTestContext, at: &'static str, modifiers: gpui_kit::Modifiers) {
+        let position = center(cx, at);
+        cx.simulate_event(gpui_kit::MouseDownEvent {
+            button: gpui_kit::MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui_kit::MouseUpEvent {
+            button: gpui_kit::MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+        });
+        draw(cx);
+    }
+
+    /// ⌘ or Ctrl click.
+    fn toggle(cx: &mut VisualTestContext, at: &'static str) {
+        let secondary = cx.update(|_, cx| gpui_kit::Modifiers::secondary_key(cx));
+        modified(cx, at, secondary);
+    }
+
+    const FIRST: &str = "sidebar-remote-session-0-0-0";
+
+    fn selected(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> usize {
+        workspace.read_with(cx, |ws, _| {
+            ws.tab_selection.as_ref().map_or(0, |s| s.selected.len())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn modified_clicks_select_machine_rows_without_opening_them(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _box) = served(cx, "select", two_sessions());
+        draw(&mut cx);
+        toggle(&mut cx, FIRST);
+        toggle(&mut cx, SECOND);
+        assert_eq!(selected(&workspace, &mut cx), 2);
+        toggle(&mut cx, SECOND);
+        assert_eq!(selected(&workspace, &mut cx), 1);
+        modified(&mut cx, FIRST, gpui_kit::Modifiers::shift());
+        assert!(followed(&workspace, &mut cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn closing_several_asks_while_one_is_working(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received) =
+            served(cx, "close-many", working_sessions());
+        draw(&mut cx);
+        toggle(&mut cx, FIRST);
+        modified(&mut cx, SECOND, gpui_kit::Modifiers::shift());
+        assert_eq!(selected(&workspace, &mut cx), 2);
+        let position = center(&mut cx, SECOND);
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        // Pin both, then Close both.
+        cx.simulate_keystrokes("down down enter");
+        draw(&mut cx);
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        let before = sent_until_now(&saved.fingerprint, &received, &mut cx);
+        assert!(before.iter().all(|m| m["type"] != "close"), "{before:?}");
+    }
+
+    #[gpui_kit::test]
+    fn closing_several_idle_sessions_ends_each(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, saved, _scratch, received) =
+            served(cx, "close-idle-many", two_sessions());
+        draw(&mut cx);
+        toggle(&mut cx, FIRST);
+        toggle(&mut cx, SECOND);
+        let position = center(&mut cx, SECOND);
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        cx.simulate_keystrokes("down down enter");
+        draw(&mut cx);
+        let before = sent_until_now(&saved.fingerprint, &received, &mut cx);
+        let closed = before.iter().filter(|m| m["type"] == "close").count();
+        assert_eq!(closed, 2, "{before:?}");
+    }
+
+    #[gpui_kit::test]
+    fn a_range_mixes_local_tabs_and_machine_rows_and_pins_them(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _box) = served(cx, "mixed", two_sessions());
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.spaces[0].sidebar_expanded = true;
+                let root = ws.spaces[0].root.clone();
+                ws.open_tab(
+                    crate::shared::pane::PaneKind::Terminal,
+                    root,
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+            })
+        });
+        draw(&mut cx);
+        let local = center(&mut cx, "sidebar-tab-0-0");
+        press(&mut cx, local, gpui_kit::MouseButton::Left, 1);
+        modified(&mut cx, SECOND, gpui_kit::Modifiers::shift());
+        assert_eq!(selected(&workspace, &mut cx), 3);
+        let position = center(&mut cx, SECOND);
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        cx.simulate_keystrokes("down enter");
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            assert_eq!(ws.spaces[0].tabs.len(), 3);
+            assert!(ws.spaces[0].tabs.iter().all(|tab| tab.pinned));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_selection_with_a_listed_shell_cannot_pin(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, _box) =
+            served_with(cx, "cant-pin", working_sessions(), true);
+        cx.update(|_, cx| {
+            remote::set_terminal_list(
+                &saved.fingerprint,
+                vec![remote::TerminalInfo {
+                    terminal: "shell".into(),
+                    cwd: "/srv/x".into(),
+                }],
+                cx,
+            )
+        });
+        draw(&mut cx);
+        toggle(&mut cx, SECOND);
+        toggle(&mut cx, "detached-relay-terminal");
+        let position = center(&mut cx, SECOND);
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        // Pin is disabled, so the first item that can be picked is Close,
+        // which asks first: a session is working.
+        cx.simulate_keystrokes("down enter");
+        draw(&mut cx);
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(
+            followed(&workspace, &mut cx).is_empty(),
+            "nothing was pinned"
+        );
+    }
+
+    fn above(cx: &mut VisualTestContext, a: &'static str, b: &'static str) -> bool {
+        center(cx, a).y < center(cx, b).y
+    }
+
+    /// The order saved for `box`, as session ids.
+    fn saved_order(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        workspace.read_with(cx, |ws, cx| {
+            ws.snapshot(cx)
+                .machine_orders
+                .iter()
+                .flat_map(|order| order.items.iter())
+                .map(|item| match item {
+                    super::MachineItem::Session(id) | super::MachineItem::Terminal(id) => {
+                        id.clone()
+                    }
+                })
+                .collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn move_down_reorders_a_folder_groups_rows(cx: &mut TestAppContext) {
+        let (workspace, mut cx, _saved, _scratch, _box) = served(cx, "move", two_sessions());
+        draw(&mut cx);
+        let position = center(&mut cx, FIRST);
+        press(&mut cx, position, gpui_kit::MouseButton::Right, 1);
+        // Pin, Rename, Move down (Move up is disabled on the first).
+        cx.simulate_keystrokes("down down down enter");
+        draw(&mut cx);
+        assert_eq!(saved_order(&workspace, &mut cx), ["second", "first"]);
+        // The rows keep their keys by position: the first is now "second".
+        browse(&workspace, &mut cx);
+        cx.simulate_keystrokes("enter");
+        draw(&mut cx);
+        assert_eq!(followed(&workspace, &mut cx), ["second"]);
+    }
+
+    #[gpui_kit::test]
+    fn dragging_a_row_onto_another_reorders_a_machine_workspaces_rows(cx: &mut TestAppContext) {
+        let sessions = vec![
+            listed("first", Some("/srv/app")),
+            listed("second", Some("/srv/app")),
+        ];
+        let (workspace, mut cx, saved, _scratch, _box) = served(cx, "drag-order", sessions);
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add_machine_space(&saved.fingerprint, "/srv/app", cx)
+            })
+        });
+        drag(
+            &mut cx,
+            "sidebar-remote-session-0-w0-1",
+            "sidebar-remote-session-0-w0-0",
+        );
+        assert_eq!(saved_order(&workspace, &mut cx), ["second", "first"]);
+        assert!(above(
+            &mut cx,
+            "sidebar-remote-session-0-w0-0",
+            "sidebar-remote-session-0-w0-1"
+        ));
+    }
+
+    // ── Closing a selection never ends an agent without saying so ────────
+
+    use gentle_core::remote_tab_close::RemoteTabClose as CloseChoice;
+
+    fn remember(cx: &mut VisualTestContext, choice: CloseChoice) {
+        cx.update(|_, cx| {
+            cx.set_global(super::super::super::remote_close::Choice(choice));
+        });
+    }
+
+    fn dialog(cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| window.has_active_dialog(cx))
+    }
+
+    /// The Leave running / End question is what is up.
+    fn asking(cx: &mut VisualTestContext) -> bool {
+        dialog(cx) && cx.debug_bounds("remote-close-end").is_some()
+    }
+
+    fn answer(cx: &mut VisualTestContext, button: &'static str) {
+        let at = center(cx, button);
+        cx.simulate_click(at, gpui_kit::Modifiers::none());
+        draw(cx);
+        assert!(!dialog(cx), "a second dialog followed the answer");
+    }
+
+    /// The sessions `box` was sent a `close` for, until now.
+    fn closed_ids(
+        saved: &SavedMachine,
+        received: &std::sync::mpsc::Receiver<serde_json::Value>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<String> {
+        let mut ids: Vec<String> = sent_until_now(&saved.fingerprint, received, cx)
+            .into_iter()
+            .filter(|m| m["type"] == "close")
+            .map(|m| m["session"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Select both rows and pick Close in their menu.
+    fn close_both(cx: &mut VisualTestContext) {
+        draw(cx);
+        toggle(cx, FIRST);
+        toggle(cx, SECOND);
+        pick_close(cx);
+    }
+
+    fn pick_close(cx: &mut VisualTestContext) {
+        let at = center(cx, SECOND);
+        press(cx, at, gpui_kit::MouseButton::Right, 1);
+        cx.simulate_keystrokes("down down enter");
+        draw(cx);
+    }
+
+    /// Two listed rows, one working: the answer to the one question.
+    fn listed_selection(cx: &mut TestAppContext, name: &str, button: &'static str) -> Vec<String> {
+        let (_workspace, mut cx, saved, _scratch, received) = served(cx, name, working_sessions());
+        close_both(&mut cx);
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+        answer(&mut cx, button);
+        closed_ids(&saved, &received, &mut cx)
+    }
+
+    #[gpui_kit::test]
+    fn ending_a_listed_selection_ends_each(cx: &mut TestAppContext) {
+        let ids = listed_selection(cx, "sel-end", "remote-close-end");
+        assert_eq!(ids, ["first", "second"]);
+    }
+
+    #[gpui_kit::test]
+    fn leaving_a_listed_selection_sends_nothing(cx: &mut TestAppContext) {
+        assert!(listed_selection(cx, "sel-leave", "remote-close-leave").is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn cancelling_a_listed_selection_sends_nothing(cx: &mut TestAppContext) {
+        assert!(listed_selection(cx, "sel-cancel", "remote-close-cancel").is_empty());
+    }
+
+    fn remembered(cx: &mut TestAppContext, name: &str, choice: CloseChoice) -> Vec<String> {
+        let (_workspace, mut cx, saved, _scratch, received) = served(cx, name, working_sessions());
+        remember(&mut cx, choice);
+        close_both(&mut cx);
+        assert!(!dialog(&mut cx));
+        closed_ids(&saved, &received, &mut cx)
+    }
+
+    #[gpui_kit::test]
+    fn a_remembered_leave_keeps_listed_sessions_without_a_dialog(cx: &mut TestAppContext) {
+        assert!(remembered(cx, "sel-kept", CloseChoice::Leave).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_remembered_end_ends_listed_sessions_without_a_dialog(cx: &mut TestAppContext) {
+        let ids = remembered(cx, "sel-ended", CloseChoice::End);
+        assert_eq!(ids, ["first", "second"]);
+    }
+
+    /// Both sessions open as tabs of a server with no undo, and selected.
+    fn open_selection(
+        cx: &mut TestAppContext,
+        name: &str,
+        choice: CloseChoice,
+    ) -> (
+        Entity<Workspace>,
+        VisualTestContext,
+        SavedMachine,
+        Scratch,
+        std::sync::mpsc::Receiver<serde_json::Value>,
+        impl Sized,
+    ) {
+        let (workspace, mut cx, saved, scratch, received) = served(cx, name, two_sessions());
+        remember(&mut cx, choice);
+        let agents = (
+            open_played(&workspace, &saved, "first", &mut cx),
+            open_played(&workspace, &saved, "second", &mut cx),
+        );
+        (workspace, cx, saved, scratch, received, agents)
+    }
+
+    /// Close the two open tabs' rows; `button` answers the question.
+    fn close_open(
+        cx: &mut TestAppContext,
+        name: &str,
+        button: &'static str,
+    ) -> (Vec<String>, Vec<String>) {
+        let (workspace, mut cx, saved, _scratch, received, _agents) =
+            open_selection(cx, name, CloseChoice::Ask);
+        close_both(&mut cx);
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+        answer(&mut cx, button);
+        let mut open = followed(&workspace, &mut cx);
+        open.sort();
+        (open, closed_ids(&saved, &received, &mut cx))
+    }
+
+    #[gpui_kit::test]
+    fn ending_open_selected_tabs_ends_their_agents(cx: &mut TestAppContext) {
+        let (open, ids) = close_open(cx, "open-end", "remote-close-end");
+        assert!(open.is_empty(), "{open:?}");
+        assert_eq!(ids, ["first", "second"]);
+    }
+
+    #[gpui_kit::test]
+    fn leaving_open_selected_tabs_detaches_them(cx: &mut TestAppContext) {
+        let (open, ids) = close_open(cx, "open-leave", "remote-close-leave");
+        assert!(open.is_empty(), "{open:?}");
+        assert!(ids.is_empty(), "{ids:?}");
+    }
+
+    #[gpui_kit::test]
+    fn cancelling_open_selected_tabs_closes_nothing(cx: &mut TestAppContext) {
+        let (open, ids) = close_open(cx, "open-cancel", "remote-close-cancel");
+        assert_eq!(open, ["first", "second"]);
+        assert!(ids.is_empty(), "{ids:?}");
+    }
+
+    fn remembered_open(cx: &mut TestAppContext, name: &str, choice: CloseChoice) -> Vec<String> {
+        let (workspace, mut cx, saved, _scratch, received, _agents) =
+            open_selection(cx, name, choice);
+        close_both(&mut cx);
+        assert!(!dialog(&mut cx));
+        assert!(followed(&workspace, &mut cx).is_empty());
+        closed_ids(&saved, &received, &mut cx)
+    }
+
+    #[gpui_kit::test]
+    fn a_remembered_leave_detaches_open_selected_tabs(cx: &mut TestAppContext) {
+        assert!(remembered_open(cx, "open-kept", CloseChoice::Leave).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_remembered_end_ends_open_selected_tabs(cx: &mut TestAppContext) {
+        let ids = remembered_open(cx, "open-ended", CloseChoice::End);
+        assert_eq!(ids, ["first", "second"]);
+    }
+
+    /// The tab menu's own selection (no machine row in hand) asks too.
+    #[gpui_kit::test]
+    fn closing_selected_remote_tabs_from_the_tab_menu_asks(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received, _agents) =
+            open_selection(cx, "tab-menu", CloseChoice::Ask);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let ids = ws.spaces[0].tabs.iter().map(|tab| tab.id).collect();
+                ws.close_selected_tabs(0, ids, window, cx);
+            })
+        });
+        draw(&mut cx);
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+        answer(&mut cx, "remote-close-cancel");
+        assert_eq!(followed(&workspace, &mut cx).len(), 2);
+    }
+
+    /// One open tab and one listed working session, in one question.
+    fn close_mixed(cx: &mut TestAppContext, name: &str, button: &'static str) -> Vec<String> {
+        let (workspace, mut cx, saved, _scratch, received) = served(cx, name, working_sessions());
+        let _agent = open_played(&workspace, &saved, "first", &mut cx);
+        close_both(&mut cx);
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+        answer(&mut cx, button);
+        closed_ids(&saved, &received, &mut cx)
+    }
+
+    #[gpui_kit::test]
+    fn ending_a_mixed_selection_ends_both(cx: &mut TestAppContext) {
+        let ids = close_mixed(cx, "mixed-end", "remote-close-end");
+        assert_eq!(ids, ["first", "second"]);
+    }
+
+    #[gpui_kit::test]
+    fn leaving_a_mixed_selection_ends_neither(cx: &mut TestAppContext) {
+        assert!(close_mixed(cx, "mixed-leave", "remote-close-leave").is_empty());
+    }
+
+    // ── The status is read when the action runs ──────────────────────────
+
+    fn lists(cx: &mut VisualTestContext, saved: &SavedMachine, sessions: Vec<SessionInfo>) {
+        cx.update(|_, cx| remote::set_session_list(&saved.fingerprint, sessions, cx));
+    }
+
+    /// The × as drawn while idle, pressed after the session started working.
+    #[gpui_kit::test]
+    fn a_session_working_since_it_was_drawn_is_asked_about(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, saved, _scratch, received) =
+            served(cx, "late-row", two_sessions());
+        draw(&mut cx);
+        let row = center(&mut cx, SECOND);
+        cx.simulate_mouse_move(row, None, gpui_kit::Modifiers::none());
+        draw(&mut cx);
+        let close = center(&mut cx, "sidebar-close-remote-session-0-0-1");
+        lists(&mut cx, &saved, working_sessions());
+        cx.simulate_click(close, gpui_kit::Modifiers::none());
+        draw(&mut cx);
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_session_working_since_its_menu_opened_is_asked_about(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, saved, _scratch, received) =
+            served(cx, "late-menu", two_sessions());
+        draw(&mut cx);
+        let row = center(&mut cx, SECOND);
+        press(&mut cx, row, gpui_kit::MouseButton::Right, 1);
+        lists(&mut cx, &saved, working_sessions());
+        // Pin, Rename, Move up, End session.
+        cx.simulate_keystrokes("down down down down enter");
+        draw(&mut cx);
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_session_working_since_the_selection_menu_opened_is_asked_about(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, saved, _scratch, received) =
+            served(cx, "late-selection", two_sessions());
+        draw(&mut cx);
+        toggle(&mut cx, FIRST);
+        toggle(&mut cx, SECOND);
+        let row = center(&mut cx, SECOND);
+        press(&mut cx, row, gpui_kit::MouseButton::Right, 1);
+        lists(&mut cx, &saved, working_sessions());
+        cx.simulate_keystrokes("down down enter");
+        draw(&mut cx);
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    /// Gone from the list, or listed without saying what it does.
+    #[gpui_kit::test]
+    fn a_session_of_unknown_status_is_asked_about(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, saved, _scratch, received) = served(
+            cx,
+            "unknown",
+            vec![
+                listed("first", Some("/srv/x")),
+                listed("second", Some("/srv/x")),
+            ],
+        );
+        draw(&mut cx);
+        close_row(&mut cx, "sidebar-close-remote-session-0-0-1");
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    /// Every tab's panes are at work.
+    fn all_working(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, _| {
+                let panes: Vec<_> = ws.spaces[0]
+                    .tabs
+                    .iter()
+                    .flat_map(|tab| tab.leaves())
+                    .collect();
+                for pane in panes {
+                    ws.panes.get_mut(&pane).unwrap().running = true;
+                }
+            })
+        });
+    }
+
+    /// A working local tab beside a working listed session.
+    fn local_and_listed(
+        cx: &mut TestAppContext,
+        name: &str,
+        choice: CloseChoice,
+    ) -> (
+        Entity<Workspace>,
+        VisualTestContext,
+        SavedMachine,
+        Scratch,
+        std::sync::mpsc::Receiver<serde_json::Value>,
+    ) {
+        let (workspace, mut cx, saved, scratch, received) = served(cx, name, working_sessions());
+        remember(&mut cx, choice);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.spaces[0].sidebar_expanded = true;
+                let root = ws.spaces[0].root.clone();
+                let kind = crate::shared::pane::PaneKind::Terminal;
+                ws.open_tab(kind, root, None, None, window, cx);
+            })
+        });
+        draw(&mut cx);
+        all_working(&workspace, &mut cx);
+        let local = center(&mut cx, "sidebar-tab-0-0");
+        press(&mut cx, local, gpui_kit::MouseButton::Left, 1);
+        modified(&mut cx, SECOND, gpui_kit::Modifiers::shift());
+        pick_close(&mut cx);
+        (workspace, cx, saved, scratch, received)
+    }
+
+    fn tab_count(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> usize {
+        workspace.read_with(cx, |ws, _| ws.spaces[0].tabs.len())
+    }
+
+    /// One question, with the local warning in it; cancelling leaves both.
+    #[gpui_kit::test]
+    fn a_local_tab_and_a_remote_agent_close_from_one_dialog(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received) =
+            local_and_listed(cx, "one-dialog", CloseChoice::Ask);
+        let tabs = tab_count(&workspace, &mut cx);
+        assert!(asking(&mut cx));
+        let title = workspace.read_with(&cx, |ws, _| {
+            let pane = ws.spaces[0].tabs[0].leaves()[0];
+            ws.panes[&pane].title.clone()
+        });
+        let warning = cx.update(|_, cx| {
+            super::super::super::panes::close_warnings(&[], std::slice::from_ref(&title), cx)
+        });
+        assert!(warning.contains(title.as_ref()), "{warning}");
+        let shown: &'static str = format!("remote-close-warnings: {warning}").leak();
+        assert!(cx.debug_bounds(shown).is_some(), "{shown}");
+        answer(&mut cx, "remote-close-cancel");
+        assert_eq!(tab_count(&workspace, &mut cx), tabs);
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    /// A remembered answer keeps the local "Close anyway?", and cancelling
+    /// it ends nothing anywhere.
+    #[gpui_kit::test]
+    fn a_remembered_end_still_waits_for_the_local_confirmation(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received) =
+            local_and_listed(cx, "local-confirm", CloseChoice::End);
+        let tabs = tab_count(&workspace, &mut cx);
+        assert!(dialog(&mut cx) && !asking(&mut cx));
+        cx.simulate_keystrokes("escape");
+        draw(&mut cx);
+        assert!(!dialog(&mut cx));
+        assert_eq!(tab_count(&workspace, &mut cx), tabs);
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    // ── A local workspace's menu ─────────────────────────────────────────
+
+    /// Open the first workspace's menu as `from` the sidebar row or the
+    /// chip, pick with `keys`, and say the kinds of its tabs after, and
+    /// whether a dialog or an overlay came up.
+    fn local_menu(
+        cx: &mut TestAppContext,
+        name: &str,
+        sidebar: bool,
+        spaces: usize,
+        keys: &str,
+    ) -> (Vec<crate::shared::pane::PaneKind>, bool, bool) {
+        use super::super::super::menu::WorkspaceMenuSource as From;
+        let (workspace, mut cx, _saved, scratch, _box) = served(cx, name, two_sessions());
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                for n in 1..spaces {
+                    ws.spaces
+                        .push(Space::new(format!("other-{n}"), scratch.0.clone()));
+                }
+                let from = if sidebar {
+                    From::SidebarRow
+                } else {
+                    From::Chip
+                };
+                let at = gpui_kit::point(gpui_kit::px(40.), gpui_kit::px(40.));
+                ws.open_workspace_menu(0, from, at, window, cx);
+            })
+        });
+        draw(&mut cx);
+        cx.simulate_keystrokes(keys);
+        draw(&mut cx);
+        let dialog = dialog(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            let kinds = ws.spaces[0]
+                .tabs
+                .iter()
+                .flat_map(|tab| tab.leaves())
+                .filter_map(|pane| Some(ws.panes.get(&pane)?.item.kind))
+                .collect();
+            (kinds, dialog, ws.overlay.is_some())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_local_workspaces_sidebar_menu_keeps_its_order(cx: &mut TestAppContext) {
+        use crate::shared::pane::PaneKind::{Agent, Terminal};
+        // Rename, Project group…, Badge…, then the new tabs.
+        let agent = local_menu(cx, "menu-a", true, 1, "down down down down enter").0;
+        assert_eq!(agent, [Agent]);
+        let terminal = local_menu(cx, "menu-t", true, 1, "down down down down down enter").0;
+        assert_eq!(terminal, [Terminal]);
+        // The last one that can be picked: New workspace while Delete is
+        // greyed, else Delete.
+        let (_, dialog, overlay) = local_menu(cx, "menu-n", true, 1, "up enter");
+        assert!(overlay && !dialog);
+        let (_, dialog, overlay) = local_menu(cx, "menu-d", true, 2, "up enter");
+        assert!(dialog && !overlay);
+    }
+
+    #[gpui_kit::test]
+    fn a_local_workspaces_chip_menu_has_no_project_group(cx: &mut TestAppContext) {
+        use crate::shared::pane::PaneKind::Agent;
+        let agent = local_menu(cx, "menu-c", false, 1, "down down down enter").0;
+        assert_eq!(agent, [Agent]);
+    }
+
+    /// A remembered Leave is about other machines: this computer's detached
+    /// session in the selection still ends, as its own × ends it.
+    #[gpui_kit::test]
+    fn a_remembered_leave_still_ends_this_computers_listed_session(cx: &mut TestAppContext) {
+        use std::io::BufRead as _;
+
+        let (workspace, mut cx, saved, _scratch, received) =
+            served(cx, "here-leave", two_sessions());
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let here =
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Unix(ours), "here".into())
+                .unwrap();
+        let (out, received_here) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(message) = serde_json::from_str(&line) {
+                    let _ = out.send(message);
+                }
+            }
+        });
+        cx.update(|_, cx| remote::serve_this_machine(here, vec![listed("mine", None)], cx));
+        remember(&mut cx, CloseChoice::Leave);
+        draw(&mut cx);
+        // This computer's detached rows aren't selectable: both are handed in.
+        let mine = remote::SessionRef {
+            machine: gentle_core::remote_machines::THIS_MACHINE.into(),
+            ..session_at(&saved, "mine")
+        };
+        let rows = [mine, session_at(&saved, "second")].map(super::super::MachineTarget::Session);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.close_remote_selection(0, &[], &rows, window, cx);
+            })
+        });
+        draw(&mut cx);
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+        let (close, _) = sent(&received_here, "close");
+        assert_eq!(close["session"], "mine");
+    }
+
+    // ── What a close may rely on ─────────────────────────────────────────
+
+    /// Connected again but not listed yet: the sessions held are the old
+    /// ones, so what they are doing isn't known.
+    fn reconnected(
+        cx: &mut VisualTestContext,
+        saved: &SavedMachine,
+    ) -> std::sync::mpsc::Receiver<serde_json::Value> {
+        use std::io::BufRead as _;
+
+        // What the tab sends leaves on the connection's writer thread.
+        cx.executor().allow_parking();
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection =
+            pi_rpc::remote::Connection::plain(pi_rpc::remote::Stream::Unix(ours), "box".into())
+                .unwrap();
+        let (out, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(theirs).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(message) = serde_json::from_str(&line) {
+                    let _ = out.send(message);
+                }
+            }
+        });
+        cx.update(|_, cx| {
+            let hello = pi_rpc::remote::plain::hello();
+            remote::reconnect(&saved.fingerprint, Some(connection), &hello, cx);
+        });
+        draw(cx);
+        received
+    }
+
+    #[gpui_kit::test]
+    fn a_row_closed_before_the_new_list_is_asked_about(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, saved, _scratch, _old) = served(cx, "relist-row", two_sessions());
+        draw(&mut cx);
+        let received = reconnected(&mut cx, &saved);
+        close_row(&mut cx, "sidebar-close-remote-session-0-0-1");
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_selection_closed_before_the_new_list_is_asked_about(cx: &mut TestAppContext) {
+        let (_workspace, mut cx, saved, _scratch, _old) = served(cx, "relist-sel", two_sessions());
+        draw(&mut cx);
+        let received = reconnected(&mut cx, &saved);
+        close_both(&mut cx);
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    /// End, then cancel the local warning: nothing stays armed, so closing
+    /// the agent's pane by keyboard asks again.
+    #[gpui_kit::test]
+    fn an_end_given_up_on_is_asked_again_by_the_keyboard(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received) = served(cx, "disarmed", two_sessions());
+        let _agent = open_played(&workspace, &saved, "second", &mut cx);
+        let (agent, id) = workspace.read_with(&cx, |ws, _| {
+            (ws.focused_pane().unwrap(), ws.spaces[0].tabs[0].id)
+        });
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let what = (
+                    crate::shared::pane::PaneKind::Terminal,
+                    std::env::temp_dir(),
+                );
+                ws.split(
+                    crate::shared::pane::SplitAxis::Horizontal,
+                    Some(what),
+                    false,
+                    window,
+                    cx,
+                );
+                let shell = ws.focused_pane().unwrap();
+                ws.panes.get_mut(&shell).unwrap().running = true;
+                ws.close_tab_by_id(id, window, cx);
+            })
+        });
+        draw(&mut cx);
+        assert!(asking(&mut cx));
+        let end = center(&mut cx, "remote-close-end");
+        cx.simulate_click(end, gpui_kit::Modifiers::none());
+        draw(&mut cx);
+        assert!(dialog(&mut cx) && !asking(&mut cx), "the local warning");
+        cx.simulate_keystrokes("escape");
+        draw(&mut cx);
+        assert!(!dialog(&mut cx));
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.focus_pane(agent, window, cx);
+                ws.on_close_pane(&super::super::super::ClosePane, window, cx);
+            })
+        });
+        draw(&mut cx);
+        assert!(asking(&mut cx));
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    /// An agent joins a selected tab while the question is up: End was not
+    /// said of it, so it is asked again.
+    #[gpui_kit::test]
+    fn an_agent_the_question_did_not_cover_is_asked_about(cx: &mut TestAppContext) {
+        let mut sessions = working_sessions();
+        sessions.push(SessionInfo {
+            activity: Some(pi_rpc::remote::relay::Activity::Idle),
+            ..listed("third", Some("/srv/x"))
+        });
+        let (workspace, mut cx, saved, _scratch, received) = served(cx, "uncovered", sessions);
+        let _first = open_played(&workspace, &saved, "first", &mut cx);
+        close_both(&mut cx);
+        assert!(asking(&mut cx));
+        let first = workspace.read_with(&cx, |ws, _| ws.focused_pane().unwrap());
+        let _third = open_played(&workspace, &saved, "third", &mut cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let joined = ws.spaces[0].tabs[ws.spaces[0].active].id;
+                ws.reveal_pane(first, window, cx);
+                ws.drop_tab_on_pane(
+                    joined,
+                    first,
+                    super::super::super::DropZone::Right,
+                    window,
+                    cx,
+                );
+            })
+        });
+        draw(&mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            let tab = ws.spaces[0]
+                .tabs
+                .iter()
+                .find(|t| t.leaves().contains(&first));
+            assert_eq!(tab.unwrap().leaves().len(), 2, "the agent joined the tab");
+        });
+        let end = center(&mut cx, "remote-close-end");
+        cx.simulate_click(end, gpui_kit::Modifiers::none());
+        draw(&mut cx);
+        assert!(asking(&mut cx), "asked again");
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    // ── One tab's question covers only the agents it was about ───────────
+
+    /// Open session `id` and move its pane into the tab holding `into`.
+    fn join(
+        workspace: &Entity<Workspace>,
+        saved: &SavedMachine,
+        id: &str,
+        into: crate::features::workspace::PaneId,
+        cx: &mut VisualTestContext,
+    ) -> (
+        std::sync::mpsc::Receiver<serde_json::Value>,
+        std::sync::Arc<pi_rpc::remote::RemoteSession>,
+    ) {
+        let agent = open_played(workspace, saved, id, cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let joined = ws.spaces[0].tabs[ws.spaces[0].active].id;
+                ws.reveal_pane(into, window, cx);
+                let below = super::super::super::DropZone::Bottom;
+                ws.drop_tab_on_pane(joined, into, below, window, cx);
+            })
+        });
+        draw(cx);
+        agent
+    }
+
+    fn close_the_tab(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let id = ws.spaces[0].tabs[ws.spaces[0].active].id;
+                ws.close_tab_by_id(id, window, cx);
+            })
+        });
+        draw(cx);
+    }
+
+    fn click_end(cx: &mut VisualTestContext) {
+        let end = center(cx, "remote-close-end");
+        cx.simulate_click(end, gpui_kit::Modifiers::none());
+        draw(cx);
+    }
+
+    #[gpui_kit::test]
+    fn an_agent_joining_a_tab_before_its_warning_is_accepted_is_asked_about(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, mut cx, saved, _scratch, received) =
+            served(cx, "tab-uncovered", two_sessions());
+        let _first = open_played(&workspace, &saved, "first", &mut cx);
+        let first = workspace.read_with(&cx, |ws, _| ws.focused_pane().unwrap());
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let what = (
+                    crate::shared::pane::PaneKind::Terminal,
+                    std::env::temp_dir(),
+                );
+                let axis = crate::shared::pane::SplitAxis::Horizontal;
+                ws.split(axis, Some(what), false, window, cx);
+                let shell = ws.focused_pane().unwrap();
+                ws.panes.get_mut(&shell).unwrap().running = true;
+            })
+        });
+        close_the_tab(&workspace, &mut cx);
+        assert!(asking(&mut cx));
+        click_end(&mut cx);
+        assert!(dialog(&mut cx) && !asking(&mut cx), "the local warning");
+        // Another agent joins the tab before the warning is accepted.
+        let warning = cx.update(|window, cx| window.focused(cx)).unwrap();
+        let _second = join(&workspace, &saved, "second", first, &mut cx);
+        workspace.read_with(&cx, |ws, _| {
+            let tab = ws.spaces[0]
+                .tabs
+                .iter()
+                .find(|t| t.leaves().contains(&first));
+            assert_eq!(tab.unwrap().leaves().len(), 3, "the agent joined the tab");
+        });
+        cx.update(|window, cx| window.focus(&warning, cx));
+        draw(&mut cx);
+        cx.simulate_keystrokes("enter");
+        draw(&mut cx);
+        assert!(asking(&mut cx), "asked again");
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    /// The pane holds another agent by the time the question is answered:
+    /// End was not said of it.
+    #[gpui_kit::test]
+    fn a_pane_whose_agent_changed_under_the_question_is_asked_about(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received) =
+            served(cx, "pane-changed", two_sessions());
+        let _first = open_played(&workspace, &saved, "first", &mut cx);
+        let first = workspace.read_with(&cx, |ws, _| ws.focused_pane().unwrap());
+        let _second = open_played(&workspace, &saved, "second", &mut cx);
+        let second = workspace.read_with(&cx, |ws, _| ws.focused_pane().unwrap());
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.reveal_pane(first, window, cx);
+                ws.close_pane(first, window, cx);
+            })
+        });
+        draw(&mut cx);
+        assert!(asking(&mut cx));
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws, _| {
+                let other = ws.panes[&second].session.clone();
+                ws.panes.get_mut(&first).unwrap().session = other;
+            })
+        });
+        click_end(&mut cx);
+        assert!(asking(&mut cx), "asked again");
+        assert!(closed_ids(&saved, &received, &mut cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_with_two_remote_agents_asks_about_both(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received) = served(cx, "tab-two", two_sessions());
+        let _first = open_played(&workspace, &saved, "first", &mut cx);
+        let first = workspace.read_with(&cx, |ws, _| ws.focused_pane().unwrap());
+        let _second = join(&workspace, &saved, "second", first, &mut cx);
+        close_the_tab(&workspace, &mut cx);
+        assert!(asking(&mut cx));
+        let why = cx.update(|_, cx| {
+            crate::shared::language::text(cx, "workspace.remote_close.many.why").replace("{}", "2")
+        });
+        let shown: &'static str = format!("remote-close-why: {why}").leak();
+        assert!(cx.debug_bounds(shown).is_some(), "{shown}");
+        click_end(&mut cx);
+        assert!(!dialog(&mut cx));
+        assert_eq!(closed_ids(&saved, &received, &mut cx), ["first", "second"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_with_one_remote_agent_takes_one_question(cx: &mut TestAppContext) {
+        let (workspace, mut cx, saved, _scratch, received) = served(cx, "tab-one", two_sessions());
+        let _first = open_played(&workspace, &saved, "first", &mut cx);
+        close_the_tab(&workspace, &mut cx);
+        assert!(asking(&mut cx));
+        click_end(&mut cx);
+        assert!(!dialog(&mut cx));
+        assert_eq!(closed_ids(&saved, &received, &mut cx), ["first"]);
     }
 }

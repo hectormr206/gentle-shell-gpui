@@ -37,6 +37,7 @@
 //! (`--web`, or `web` from this machine), serves the phone on loopback
 //! ([`crate::web`]).
 
+pub(crate) mod continues;
 mod engines;
 mod library;
 mod models;
@@ -75,6 +76,7 @@ use crate::role::Role;
 use crate::saved::{self, Permissions, Saved};
 use crate::tailnet::{self, Tailscale};
 use crate::web;
+pub use continues::Continues;
 use engines::{Change, Trial, Why};
 use library::Library;
 use models::Models;
@@ -945,6 +947,8 @@ struct Session {
     /// work was started or continued, or the agent was started (Unix ms).
     activity: Activity,
     since: u64,
+    /// The list's number for `activity`, new each time it changes.
+    listed_generation: u64,
     /// Idle age starts here until the agent first does work. Starting an
     /// agent alone does not impose the explicit hibernate quiet window.
     awake_since: Instant,
@@ -968,6 +972,8 @@ struct Session {
     /// out sets it. Kept across restarts, sleeps and wakes until then, so
     /// whoever comes back to it is told.
     interrupted: bool,
+    /// Whether it goes on by itself after a restart ([`continues`]).
+    continues: Continues,
     /// Its title is the name its agent gave it, which a prompt never
     /// replaces.
     named: bool,
@@ -1019,7 +1025,36 @@ impl Session {
     /// earlier end did and it hasn't run since. A question alone doesn't
     /// count: one a turn asked has the turn running.
     fn unfinished(&self) -> bool {
-        self.interrupted || self.running || !self.background.is_empty()
+        self.interrupted || self.runs()
+    }
+
+    /// Whether a run or work in the background is under way.
+    fn runs(&self) -> bool {
+        self.running || !self.background.is_empty()
+    }
+
+    /// Whether the server ending now cuts something of it, or the last end
+    /// did and it hasn't run since.
+    fn is_cut(&self) -> bool {
+        self.continues.cut || self.runs()
+    }
+
+    /// What is saved as it changes, so a server that is killed knows it when
+    /// it is back.
+    fn cuts(&self) -> (bool, bool, bool) {
+        (self.unfinished(), self.is_cut(), self.unanswered())
+    }
+
+    /// Note whether the server ending `cut` something of it.
+    fn note_cut(&mut self, cut: bool) {
+        self.interrupted |= cut;
+        self.continues.cut |= cut;
+    }
+
+    /// Whether the server ending now leaves a question of it unanswered, or
+    /// an earlier end did and it hasn't run since.
+    fn unanswered(&self) -> bool {
+        self.continues.unanswered || !self.questions.is_empty()
     }
 
     /// What its entry in the list has for the Command center.
@@ -1252,7 +1287,7 @@ fn prompt_title(content: &Value) -> Option<String> {
             .and_then(|block| block["text"].as_str())?,
         _ => return None,
     };
-    if gentle_core::transcript::is_agent_wake(text) {
+    if gentle_core::transcript::is_agent_wake(text) || text == continues::MESSAGE {
         return None;
     }
     let text = gentle_core::attachments::summary(text);
@@ -1436,6 +1471,15 @@ fn run_summary(state: &State, run: Option<&Run>) -> (Value, Option<Activity>) {
     (summary, live.map(|session| session.activity))
 }
 
+/// A number no session was listed with before, by this server or one that ran
+/// before it (it counts on from the clock), so a client can tell a session
+/// that worked while it wasn't looking.
+fn next_generation() -> u64 {
+    static NEXT: std::sync::OnceLock<std::sync::atomic::AtomicU64> = std::sync::OnceLock::new();
+    NEXT.get_or_init(|| now_ms().into())
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1518,6 +1562,7 @@ struct Start {
     permissions: Permissions,
     profile: Option<String>,
     interrupted: bool,
+    continues: Continues,
 }
 
 struct Attachment {
@@ -1831,6 +1876,7 @@ impl State {
                 closed: s.closed.is_some(),
                 hibernated: s.asleep(),
                 session_file: s.session_file.clone(),
+                generation: Some(s.listed_generation),
                 // Its extras say it.
                 question: None,
                 agent: s.agent,
@@ -1859,6 +1905,7 @@ impl State {
             return !same;
         }
         session.activity = now;
+        session.listed_generation = next_generation();
         session.note_activity();
         true
     }
@@ -1923,6 +1970,11 @@ impl State {
                 permissions: s.permissions.clone(),
                 profile: s.profile.clone(),
                 interrupted: s.unfinished(),
+                continues: Continues {
+                    cut: s.is_cut(),
+                    unanswered: s.unanswered(),
+                    told: s.continues.told.clone(),
+                },
             })
             .chain(self.parked_bots.iter().map(|(saved, _)| saved.clone()))
             .collect()
@@ -1989,7 +2041,8 @@ impl Server {
                     .map(|entry| (entry, None)),
             );
         }
-        for entry in saved {
+        let mut cut = Vec::new();
+        for mut entry in saved {
             let cwd = PathBuf::from(&entry.cwd);
             // Ordinary sessions can start afresh. Bot sessions must resume
             // their own conversation.
@@ -1997,6 +2050,8 @@ impl Server {
                 .session_file
                 .clone()
                 .filter(|file| entry.bot_id.is_some() || Path::new(file).is_file());
+            let goes_on = self.to_go_on(&entry, resume.as_deref());
+            entry.continues.cut = goes_on;
             let started = if entry.bot_id.is_some() && resume.is_none() {
                 Err(
                     "the bot conversation file is unavailable; assignment input was not replayed"
@@ -2036,13 +2091,17 @@ impl Server {
                     permissions: entry.permissions.clone(),
                     profile: entry.profile.clone(),
                     interrupted: entry.interrupted,
+                    continues: entry.continues.clone(),
                 })
             };
             match started {
                 Ok(()) if entry.hibernated => {
                     eprintln!("session {}: restored, hibernated", entry.id)
                 }
-                Ok(()) => eprintln!("session {}: restored", entry.id),
+                Ok(()) => {
+                    eprintln!("session {}: restored", entry.id);
+                    cut.extend(goes_on.then_some(entry.id));
+                }
                 Err(why) => {
                     eprintln!("session {}: not restored: {why}", entry.id);
                     if let Some((_, reason)) = self
@@ -2071,6 +2130,8 @@ impl Server {
         // Those of sessions closed while a file couldn't be deleted, or
         // that weren't brought back.
         crate::uploads::sweep(&self.paths.dir, |id| known.iter().any(|known| known == id));
+        // Once the list is saved again, which says that they were told.
+        self.go_on(&cut);
     }
 
     /// List the saved session `entry` without starting its agent: it was
@@ -2126,6 +2187,7 @@ impl Server {
             closed: None,
             activity: Activity::Idle,
             since: now_ms(),
+            listed_generation: next_generation(),
             awake_since: Instant::now(),
             last_activity: None,
             asleep_since: Some(asleep_since),
@@ -2135,6 +2197,7 @@ impl Server {
             // Nothing of it ran when the server stopped: it was asleep.
             restored: false,
             interrupted: entry.interrupted,
+            continues: entry.continues.clone(),
             named: false,
             images: Images::default(),
             image_file: Arc::default(),
@@ -2875,7 +2938,10 @@ impl Server {
         let saved = {
             let mut state = self.state.lock().unwrap();
             state.ending = true;
-            for session in &state.sessions {
+            for session in &mut state.sessions {
+                // The run its agent's exit cuts takes its questions along.
+                session.continues.unanswered = session.unanswered();
+                session.continues.cut |= session.runs();
                 if let Some(process) = &session.process {
                     process.shutdown(STOP_GRACE);
                 }
@@ -3696,12 +3762,11 @@ impl Server {
                         // answers it from there: its agent is up, or it asks
                         // nothing, and no forwarder tells this client.
                         let found = state.session(&session).ok_or(NO_SESSION)?;
-                        let allows = answer_question(found, &id, answer)?;
+                        answer_question(found, &id, answer)?;
                         found.note_activity();
+                        // Saved first: who sees it answered may stop the server next.
+                        state.persist(&self.saved_path());
                         state.touched(&session);
-                        if allows {
-                            state.persist(&self.saved_path());
-                        }
                         return Ok(Some(wire::resolved(&session, &id)));
                     }
                 }
@@ -3731,12 +3796,11 @@ impl Server {
                     .filter(|a| a.number == serial)
                     .ok_or(NOT_ATTACHED)?;
                 let found = state.session(&session).ok_or(NO_SESSION)?;
-                let allows = answer_question(found, &id, answer)?;
+                answer_question(found, &id, answer)?;
                 found.note_activity();
+                // Saved first: who sees it answered may stop the server next.
+                state.persist(&self.saved_path());
                 state.touched(&session);
-                if allows {
-                    state.persist(&self.saved_path());
-                }
                 Ok(None)
             }
             DeviceMessage::Tailnet { enabled } => {
@@ -4900,6 +4964,7 @@ impl Server {
             permissions: Permissions::default(),
             profile: None,
             interrupted: false,
+            continues: Continues::default(),
         })?;
         if let Some(session) = self.state.lock().unwrap().session(&id) {
             session.notice = notice;
@@ -4934,6 +4999,7 @@ impl Server {
             permissions: Permissions::default(),
             profile: None,
             interrupted: false,
+            continues: Continues::default(),
         };
         self.restore_hibernated(&entry, cwd, None);
         // Whoever attaches must not wake it first.
@@ -5033,6 +5099,7 @@ impl Server {
                 permissions: Permissions::default(),
                 profile: None,
                 interrupted: false,
+                continues: Continues::default(),
             };
             self.save_bot_conversation(&start)?;
             Ok::<_, String>((start, process, incoming))
@@ -5117,6 +5184,7 @@ impl Server {
                 permissions: Permissions::default(),
                 profile: None,
                 interrupted: false,
+                continues: Continues::default(),
             },
             None,
         ));
@@ -5347,6 +5415,7 @@ impl Server {
                 closed: None,
                 activity: Activity::Idle,
                 since: now_ms(),
+                listed_generation: next_generation(),
                 awake_since: Instant::now(),
                 last_activity: None,
                 asleep_since: None,
@@ -5355,6 +5424,7 @@ impl Server {
                 session_file: start.resume,
                 restored: start.restored,
                 interrupted: start.interrupted,
+                continues: start.continues,
                 named: false,
                 images: Images::default(),
                 image_file: Arc::default(),
@@ -5652,15 +5722,15 @@ impl Server {
                             let allows =
                                 session.note_permissions(&request) | session.note_profile(&request);
                             let told = session.told.changed();
-                            let unfinished = session.unfinished();
+                            let cuts = session.cuts();
                             let run = note_run_agents(&mut session.background, &request);
                             let ended = note_agents_ended(&mut session.background, &request);
                             let jobs = (session.agent.is_some())
                                 .then(|| note_jobs(&mut session.background, &request))
                                 .flatten();
                             let cut = [run, ended, jobs].contains(&Some(true));
-                            session.interrupted |= ending && cut;
-                            if session.unfinished() != unfinished {
+                            session.note_cut(ending && cut);
+                            if session.cuts() != cuts {
                                 state.persist(&self.saved_path());
                             }
                             if ended.is_some() || told || run.is_some() || jobs.is_some() {
@@ -5680,6 +5750,7 @@ impl Server {
                             self.expire_later(id, request.id.clone(), timeout);
                         }
                         session.questions.push((request, now_ms()));
+                        state.persist(&self.saved_path());
                         state.touched(id);
                     }
                 }
@@ -5691,7 +5762,7 @@ impl Server {
                         session.sync_work();
                         session.note_command(&event);
                         let told = session.told.changed();
-                        let unfinished = session.unfinished();
+                        let cuts = session.cuts();
                         match event["type"].as_str() {
                             Some("agent_start") => {
                                 session.running = true;
@@ -5701,6 +5772,8 @@ impl Server {
                                 // working.
                                 session.restored = false;
                                 session.interrupted = false;
+                                session.continues.unanswered = false;
+                                session.continues.cut = false;
                             }
                             Some("tool_execution_start" | "tool_execution_end")
                                 if note_cancel(
@@ -5716,8 +5789,9 @@ impl Server {
                                     &event["result"]["details"],
                                 ) =>
                             {
-                                session.interrupted |=
-                                    ending && background_cut(&event["result"]["details"]);
+                                session.note_cut(
+                                    ending && background_cut(&event["result"]["details"]),
+                                );
                             }
                             Some("message_end")
                                 if event["message"]["role"] == "custom"
@@ -5726,13 +5800,14 @@ impl Server {
                                         &event["message"]["details"],
                                     ) =>
                             {
-                                session.interrupted |=
-                                    ending && background_cut(&event["message"]["details"]);
+                                session.note_cut(
+                                    ending && background_cut(&event["message"]["details"]),
+                                );
                             }
                             Some("agent_settled") => {
                                 session.running = false;
                                 // One its agent's exit cut is aborted.
-                                session.interrupted |= ending && event["aborted"] == true;
+                                session.note_cut(ending && event["aborted"] == true);
                                 // An aborted run ends its dialogs, as the
                                 // taps take it (`PiProcess::tap`).
                                 if event["aborted"] == true {
@@ -5769,7 +5844,7 @@ impl Server {
                         }
                         // Saved as it starts and ends its work, so a server
                         // that is killed says what it cut when it is back.
-                        if retitled || session.unfinished() != unfinished {
+                        if retitled || session.cuts() != cuts {
                             state.persist(&self.saved_path());
                         }
                         if retitled {
@@ -5930,6 +6005,7 @@ impl Server {
                     if let Some(process) = &session.process {
                         process.expire_ui(&question);
                     }
+                    state.persist(&server.saved_path());
                     state.touched(&id);
                 }
             }
@@ -6190,17 +6266,15 @@ fn ended_by(exit: Option<Option<i32>>, asked: bool) -> Option<String> {
         None => Some("the agent's output ended".into()),
     }
 }
-/// Answer `session`'s open question `id`, when `answer` fits it. Whether that
-/// allows something for the session.
-fn answer_question(session: &mut Session, id: &str, answer: UiAnswer) -> Result<bool, String> {
+/// Answer `session`'s open question `id`, when `answer` fits it.
+fn answer_question(session: &mut Session, id: &str, answer: UiAnswer) -> Result<(), String> {
     let index = answer_fits(session, id, &answer)?;
     let process = session.process.clone().ok_or("that session hibernated")?;
     let (question, _) = session.questions.remove(index);
-    let allows = session.note_allowed(&question, &answer);
+    session.note_allowed(&question, &answer);
     process
         .respond_ui(id, answer)
-        .map_err(|err| format!("{err:#}"))?;
-    Ok(allows)
+        .map_err(|err| format!("{err:#}"))
 }
 
 /// Where `session`'s open question `id` is, when `answer` fits it, so an
@@ -6798,6 +6872,7 @@ mod tests {
                 permissions: Permissions::default(),
                 profile: None,
                 interrupted: false,
+                continues: Continues::default(),
             },
             PathBuf::new(),
             None,
@@ -7361,6 +7436,7 @@ mod tests {
                 permissions: Permissions::default(),
                 profile: None,
                 interrupted: false,
+                continues: Continues::default(),
             },
             PathBuf::new(),
             None,
@@ -7483,6 +7559,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(server.dir());
     }
 
+    /// Without room to save that it was told, nothing would stop a loop.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_is_told_to_go_on_only_when_that_is_saved() {
+        let server = test_server("goes-on-saved", None);
+        std::fs::create_dir_all(server.dir()).unwrap();
+        work_fixture(&server);
+        let cat = PathBuf::from("/bin/cat");
+        let (process, heard) = PiProcess::spawn(&LaunchSpec {
+            program: cat.clone(),
+            args: Vec::new(),
+            cwd: server.dir().into(),
+            env: Vec::new(),
+            launcher: cat,
+            bundled: None,
+        })
+        .unwrap();
+        {
+            let mut state = server.state.lock().unwrap();
+            let session = state.session("work").unwrap();
+            session.process = Some(process.clone());
+            session.note_cut(true);
+        }
+        let asked = |server: &Server| {
+            let mut state = server.state.lock().unwrap();
+            state.session("work").unwrap().work.busy(0)
+        };
+        // A folder in the place of the file: it can't be replaced.
+        let list = server.saved_path();
+        std::fs::create_dir_all(list.join("taken")).unwrap();
+        server.go_on(&["work".into()]);
+        assert!(!asked(&server), "told without saving it");
+        std::fs::remove_dir_all(&list).unwrap();
+        server.go_on(&["work".into()]);
+        assert!(asked(&server));
+        assert!(
+            std::fs::read_to_string(&list)
+                .unwrap()
+                .contains("continued")
+        );
+        process.shutdown(Duration::ZERO);
+        drop(heard);
+        let _ = std::fs::remove_dir_all(server.dir());
+    }
+
     /// A list from before `asleepSince`: it slept the idle timeout after its
     /// conversation was last written, not when it was written.
     #[cfg(unix)]
@@ -7508,6 +7629,7 @@ mod tests {
             permissions: Permissions::default(),
             profile: None,
             interrupted: false,
+            continues: Continues::default(),
         };
         let file = file.to_string_lossy().into_owned();
         server.restore_hibernated(&entry, PathBuf::new(), Some(file));

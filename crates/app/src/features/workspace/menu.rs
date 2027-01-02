@@ -2,6 +2,7 @@
 //! workspace, so their open state can suppress tooltips and hide native web
 //! views under them.
 
+use super::session_menu::{Availability, GroupAction, GroupRow};
 use super::tab_panel::{MultiTabMenu, TabMenu, keyed_menu_item};
 use super::*;
 use crate::shared::language;
@@ -21,10 +22,24 @@ pub(super) struct OpenMenu {
 /// right-click menu) does, once the menu closed.
 pub(super) type AddMenuAction = Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
 
-/// An item of a workspace's right-click menu, local or on another machine:
-/// both show it with the same label and icon.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SpaceMenuItem {
+/// Declares the items and [`SpaceMenuItem::ALL`] from one list, so none can
+/// be left out of a menu. Declaration order is menu order.
+macro_rules! space_menu_items {
+    ($($item:ident),+ $(,)?) => {
+        /// An item of a workspace's right-click menu, local or on another
+        /// machine: both show it with the same label and icon.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) enum SpaceMenuItem {
+            $($item),+
+        }
+
+        impl SpaceMenuItem {
+            const ALL: &[Self] = &[$(Self::$item),+];
+        }
+    };
+}
+
+space_menu_items!(
     Rename,
     ProjectGroup,
     Badge,
@@ -36,9 +51,92 @@ pub(super) enum SpaceMenuItem {
     NewTowerTab,
     NewWorkspace,
     Delete,
+);
+
+/// Which workspace's menu it is.
+#[derive(Clone, Copy)]
+pub(super) enum SpaceRow {
+    /// One of this computer's; `project_group` from its sidebar row.
+    Local {
+        project_group: bool,
+        can_delete: bool,
+    },
+    /// A folder on another machine.
+    Machine {
+        terminals: bool,
+        connected: bool,
+        can_up: bool,
+        can_down: bool,
+    },
+}
+
+impl SpaceRow {
+    pub(super) fn availability(self, item: SpaceMenuItem) -> Availability {
+        use Availability::{Enabled, Hidden};
+        use SpaceMenuItem as I;
+        match self {
+            Self::Local {
+                project_group,
+                can_delete,
+            } => match item {
+                I::Rename | I::Badge | I::NewWorkspace => Enabled,
+                I::NewAgentTab | I::NewTerminalTab | I::NewCanvasTab | I::NewTowerTab => Enabled,
+                I::ProjectGroup if project_group => Enabled,
+                I::ProjectGroup => Hidden,
+                // Local workspaces are dragged to reorder.
+                I::MoveUp | I::MoveDown => Hidden,
+                I::Delete => Availability::enabled_if(can_delete),
+            },
+            Self::Machine {
+                terminals,
+                connected,
+                can_up,
+                can_down,
+            } => match item {
+                I::Rename | I::Badge | I::Delete => Enabled,
+                I::MoveUp => Availability::enabled_if(can_up),
+                I::MoveDown => Availability::enabled_if(can_down),
+                // What starts something on the machine waits for it.
+                I::NewAgentTab | I::NewWorkspace => Availability::enabled_if(connected),
+                I::NewTerminalTab if terminals => Availability::enabled_if(connected),
+                I::NewTerminalTab => Hidden,
+                // Project groups are this computer's; a canvas and Tower run here.
+                I::ProjectGroup | I::NewCanvasTab | I::NewTowerTab => Hidden,
+            },
+        }
+    }
+
+    /// The menu's lines in order, each with whether it can be picked;
+    /// `None`: a separator.
+    pub(super) fn entries(self) -> Vec<Option<(SpaceMenuItem, bool)>> {
+        let mut entries = Vec::new();
+        let mut group = None;
+        for &item in SpaceMenuItem::ALL {
+            let availability = self.availability(item);
+            if availability == Availability::Hidden {
+                continue;
+            }
+            if group.is_some_and(|group| group != item.group()) {
+                entries.push(None);
+            }
+            group = Some(item.group());
+            entries.push(Some((item, availability == Availability::Enabled)));
+        }
+        entries
+    }
 }
 
 impl SpaceMenuItem {
+    /// Items of the same group sit together; a separator parts groups.
+    fn group(self) -> u8 {
+        match self {
+            Self::Rename | Self::ProjectGroup | Self::Badge | Self::MoveUp | Self::MoveDown => 0,
+            Self::NewAgentTab | Self::NewTerminalTab | Self::NewCanvasTab | Self::NewTowerTab => 1,
+            Self::NewWorkspace => 2,
+            Self::Delete => 3,
+        }
+    }
+
     /// Its label and icon, with no action yet.
     pub fn item(self, cx: &App) -> PopupMenuItem {
         let (key, icon) = match self {
@@ -311,44 +409,41 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
-        let rename = weak.clone();
-        let group = weak.clone();
-        let badge = weak.clone();
-        let agent = weak.clone();
-        let terminal = weak.clone();
-        let canvas = weak.clone();
-        let tower = weak.clone();
-        let new_space = weak.clone();
-        let delete = weak;
-        let menu = menu
-            .min_w(rems(220. / 16.).to_pixels(window.rem_size()))
-            .item(
-                SpaceMenuItem::Rename
-                    .item(cx)
-                    .on_click(move |_, window, cx| {
-                        let _ = rename.update(cx, |this, cx| {
-                            this.start_workspace_rename(index, source, window, cx)
-                        });
-                    }),
-            );
-        let menu = if source == WorkspaceMenuSource::SidebarRow {
-            menu.item(
-                SpaceMenuItem::ProjectGroup
-                    .item(cx)
-                    .on_click(move |_, window, cx| {
-                        let _ = group.update(cx, |this, cx| {
-                            this.start_workspace_edit(index, source, true, window, cx);
-                        });
-                    }),
-            )
-        } else {
-            menu
+        let row = SpaceRow::Local {
+            project_group: source == WorkspaceMenuSource::SidebarRow,
+            can_delete,
         };
-        menu.item(
-            SpaceMenuItem::Badge
-                .item(cx)
-                .on_click(move |_, window, cx| {
-                    let _ = badge.update(cx, |this, cx| {
+        let menu = menu.min_w(rems(220. / 16.).to_pixels(window.rem_size()));
+        row.entries().into_iter().fold(menu, |menu, entry| {
+            let Some((item, enabled)) = entry else {
+                return menu.separator();
+            };
+            let line = item.item(cx).disabled(!enabled);
+            let weak = weak.clone();
+            let tab = |line: PopupMenuItem, weak: WeakEntity<Self>, kind: PaneKind| {
+                line.on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.switch_workspace(index, window, cx);
+                        let Some(root) = this.space().map(|s| s.root.clone()) else {
+                            return;
+                        };
+                        this.open_tab(kind, root, None, None, window, cx);
+                    });
+                })
+            };
+            menu.item(match item {
+                SpaceMenuItem::Rename => line.on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.start_workspace_rename(index, source, window, cx)
+                    });
+                }),
+                SpaceMenuItem::ProjectGroup => line.on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.start_workspace_edit(index, source, true, window, cx);
+                    });
+                }),
+                SpaceMenuItem::Badge => line.on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
                         // Open the picker where the menu was.
                         if let Some(position) = this.open_menu.as_ref().map(|m| m.position) {
                             this.open_badge_picker(
@@ -360,52 +455,11 @@ impl Workspace {
                         }
                     });
                 }),
-        )
-        .separator()
-        .item(
-            SpaceMenuItem::NewAgentTab
-                .item(cx)
-                .on_click(move |_, window, cx| {
-                    let _ = agent.update(cx, |this, cx| {
-                        this.switch_workspace(index, window, cx);
-                        let Some(root) = this.space().map(|s| s.root.clone()) else {
-                            return;
-                        };
-                        this.open_tab(PaneKind::Agent, root, None, None, window, cx);
-                    });
-                }),
-        )
-        .item(
-            SpaceMenuItem::NewTerminalTab
-                .item(cx)
-                .on_click(move |_, window, cx| {
-                    let _ = terminal.update(cx, |this, cx| {
-                        this.switch_workspace(index, window, cx);
-                        let Some(root) = this.space().map(|s| s.root.clone()) else {
-                            return;
-                        };
-                        this.open_tab(PaneKind::Terminal, root, None, None, window, cx);
-                    });
-                }),
-        )
-        .item(
-            SpaceMenuItem::NewCanvasTab
-                .item(cx)
-                .on_click(move |_, window, cx| {
-                    let _ = canvas.update(cx, |this, cx| {
-                        this.switch_workspace(index, window, cx);
-                        let Some(root) = this.space().map(|s| s.root.clone()) else {
-                            return;
-                        };
-                        this.open_tab(PaneKind::Canvas, root, None, None, window, cx);
-                    });
-                }),
-        )
-        .item(
-            SpaceMenuItem::NewTowerTab
-                .item(cx)
-                .on_click(move |_, window, cx| {
-                    let _ = tower.update(cx, |this, cx| {
+                SpaceMenuItem::NewAgentTab => tab(line, weak, PaneKind::Agent),
+                SpaceMenuItem::NewTerminalTab => tab(line, weak, PaneKind::Terminal),
+                SpaceMenuItem::NewCanvasTab => tab(line, weak, PaneKind::Canvas),
+                SpaceMenuItem::NewTowerTab => line.on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
                         // Gentle Tower is one tab per window: an open one
                         // is revealed wherever it is; only a new one opens
                         // in this workspace.
@@ -416,27 +470,18 @@ impl Workspace {
                         this.open_tower(window, cx);
                     });
                 }),
-        )
-        .separator()
-        .item(
-            SpaceMenuItem::NewWorkspace
-                .item(cx)
-                .on_click(move |_, window, cx| {
-                    let _ =
-                        new_space.update(cx, |this, cx| this.open_workspace_switcher(window, cx));
+                SpaceMenuItem::NewWorkspace => line.on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| this.open_workspace_switcher(window, cx));
                 }),
-        )
-        .separator()
-        .item(
-            SpaceMenuItem::Delete
-                .item(cx)
-                .disabled(!can_delete)
-                .on_click(move |_, window, cx| {
-                    let _ = delete.update(cx, |this, cx| {
+                SpaceMenuItem::Delete => line.on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
                         this.confirm_delete_workspace(index, window, cx)
                     });
                 }),
-        )
+                // Not offered on a local workspace.
+                SpaceMenuItem::MoveUp | SpaceMenuItem::MoveDown => line,
+            })
+        })
     }
 
     /// Right-click on a tab: on one of a 2+ selection, Pin/Unpin and Close
@@ -449,6 +494,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.open_rows_menu(tab.id, position, window, cx) {
+            return;
+        }
         let weak = cx.entity().downgrade();
         let ids = self.selected_tab_ids(tab.space);
         if ids.len() >= 2 && ids.contains(&tab.id) {
@@ -460,6 +508,7 @@ impl Workspace {
                     .any(|t| !t.pinned && ids.contains(&t.id)),
                 count: ids.len(),
                 ids,
+                rows: Vec::new(),
             };
             self.open_owned_menu(
                 "tab-menu",
@@ -871,67 +920,117 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_group_menu(GroupRow::Project(name), position, window, cx);
+    }
+
+    /// A group header's menu: the project group's lines, each row kind
+    /// keeping the ones that apply to it ([`GroupRow::availability`]).
+    pub(super) fn open_group_menu(
+        &mut self,
+        row: GroupRow,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = match &row {
+            GroupRow::Project(name) => name.clone(),
+            GroupRow::Folder { path, .. } => path.clone(),
+        };
         let weak = cx.entity().downgrade();
         self.open_owned_menu(
             "project-menu",
             position,
             move |menu, window, cx| {
-                let (rename, badge, add, ungroup) =
-                    (weak.clone(), weak.clone(), weak.clone(), weak.clone());
-                let (n1, n2, n3, n4) = (name.clone(), name.clone(), name.clone(), name.clone());
-                menu.min_w(rems(220. / 16.).to_pixels(window.rem_size()))
-                    .item(
-                        PopupMenuItem::new(language::text(cx, "workspace.group.rename"))
-                            .icon(Icon::new(IconName::Pencil))
-                            .on_click(move |_, window, cx| {
-                                let name = n1.clone();
-                                let _ = rename.update(cx, |this, cx| {
-                                    this.start_group_rename(name, window, cx)
-                                });
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new(language::text(cx, "workspace.group.badge"))
-                            .icon(Icon::new(IconName::Palette))
-                            .on_click(move |_, window, cx| {
-                                let name = n2.clone();
-                                let _ = badge.update(cx, |this, cx| {
-                                    if let Some(position) =
-                                        this.open_menu.as_ref().map(|m| m.position)
-                                    {
-                                        this.open_badge_picker(
-                                            super::badge::BadgeTarget::Group(name),
-                                            position,
-                                            window,
-                                            cx,
-                                        )
-                                    }
-                                });
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new(language::text(cx, "workspace.group.new_workspace"))
+                let mut menu = menu.min_w(rems(220. / 16.).to_pixels(window.rem_size()));
+                for (ix, &action) in GroupAction::ALL.iter().enumerate() {
+                    let availability = row.availability(action);
+                    if availability == Availability::Hidden {
+                        continue;
+                    }
+                    // Ungrouping sits apart from the rest.
+                    if action == GroupAction::Ungroup && ix > 0 {
+                        menu = menu.separator();
+                    }
+                    let (rename, badge, add, ungroup) =
+                        (weak.clone(), weak.clone(), weak.clone(), weak.clone());
+                    let (n1, n2, n3, n4) = (name.clone(), name.clone(), name.clone(), name.clone());
+                    let item = match action {
+                        GroupAction::Rename => {
+                            PopupMenuItem::new(language::text(cx, "workspace.group.rename"))
+                                .icon(Icon::new(IconName::Pencil))
+                                .on_click(move |_, window, cx| {
+                                    let name = n1.clone();
+                                    let _ = rename.update(cx, |this, cx| {
+                                        this.start_group_rename(name, window, cx)
+                                    });
+                                })
+                        }
+                        GroupAction::Badge => {
+                            PopupMenuItem::new(language::text(cx, "workspace.group.badge"))
+                                .icon(Icon::new(IconName::Palette))
+                                .on_click(move |_, window, cx| {
+                                    let name = n2.clone();
+                                    let _ = badge.update(cx, |this, cx| {
+                                        if let Some(position) =
+                                            this.open_menu.as_ref().map(|m| m.position)
+                                        {
+                                            this.open_badge_picker(
+                                                super::badge::BadgeTarget::Group(name),
+                                                position,
+                                                window,
+                                                cx,
+                                            )
+                                        }
+                                    });
+                                })
+                        }
+                        GroupAction::NewWorkspace => {
+                            PopupMenuItem::new(language::text(cx, "workspace.group.new_workspace"))
+                                .icon(Icon::new(IconName::FolderPlus))
+                                .on_click(move |_, window, cx| {
+                                    let name = n3.clone();
+                                    let _ = add.update(cx, |this, cx| {
+                                        this.close_menu(window, cx);
+                                        this.add_workspace_to_group(name, window, cx)
+                                    });
+                                })
+                        }
+                        GroupAction::Ungroup => {
+                            PopupMenuItem::new(language::text(cx, "workspace.group.ungroup"))
+                                .icon(Icon::new(IconName::FolderOpen))
+                                .on_click(move |_, window, cx| {
+                                    let name = n4.clone();
+                                    let _ = ungroup.update(cx, |this, cx| {
+                                        this.close_menu(window, cx);
+                                        this.ungroup_project(&name, cx)
+                                    });
+                                })
+                        }
+                    };
+                    let item = item.disabled(availability == Availability::Disabled);
+                    // A folder's row has no group: it adds the folder instead.
+                    let item = match &row {
+                        GroupRow::Project(_) => item,
+                        GroupRow::Folder { machine, path, .. } => {
+                            let (weak, machine, path) =
+                                (weak.clone(), machine.clone(), path.clone());
+                            PopupMenuItem::new(language::text(
+                                cx,
+                                "workspace.machines.folder_add_workspace",
+                            ))
                             .icon(Icon::new(IconName::FolderPlus))
+                            .disabled(availability == Availability::Disabled)
                             .on_click(move |_, window, cx| {
-                                let name = n3.clone();
-                                let _ = add.update(cx, |this, cx| {
+                                let _ = weak.update(cx, |this, cx| {
                                     this.close_menu(window, cx);
-                                    this.add_workspace_to_group(name, window, cx)
+                                    this.picked_machine_space(&machine, &path, window, cx)
                                 });
-                            }),
-                    )
-                    .separator()
-                    .item(
-                        PopupMenuItem::new(language::text(cx, "workspace.group.ungroup"))
-                            .icon(Icon::new(IconName::FolderOpen))
-                            .on_click(move |_, window, cx| {
-                                let name = n4.clone();
-                                let _ = ungroup.update(cx, |this, cx| {
-                                    this.close_menu(window, cx);
-                                    this.ungroup_project(&name, cx)
-                                });
-                            }),
-                    )
+                            })
+                        }
+                    };
+                    menu = menu.item(item);
+                }
+                menu
             },
             window,
             cx,
@@ -1583,5 +1682,37 @@ mod tests {
             })
         });
         ws.read_with(&cx, |ws, _| assert!(ws.group_rename.is_none()));
+    }
+
+    /// In the icon rail, a group's rename field floats beside its tile and
+    /// starts where the agent panel does.
+    #[::gpui::test]
+    fn renaming_a_group_from_the_icon_rail_lines_up_with_the_agent_panel(cx: &mut TestAppContext) {
+        let (ws, mut cx) = workspace_window(cx);
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| _ = window.draw(cx));
+        };
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.spaces[0].project_group = Some("G".into());
+                ws.set_tab_layout(super::super::TabLayout::Vertical, cx);
+                ws.set_sidebar_compact(true, cx);
+                ws.start_group_rename("G".into(), window, cx);
+            })
+        });
+        draw(&mut cx);
+        draw(&mut cx);
+        let field = cx
+            .debug_bounds("compact-group-rename")
+            .expect("the field is on screen");
+        let panel = cx
+            .debug_bounds("sidebar-adjacent-body")
+            .expect("the agent panel is on screen");
+        assert_eq!(
+            field.left(),
+            panel.left() - px(super::super::responsive::ROW_GAP / 2.),
+            "the field starts in the middle of the gap before the agent panel"
+        );
     }
 }

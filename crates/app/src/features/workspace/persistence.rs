@@ -372,6 +372,12 @@ impl Workspace {
                 .collect(),
             machine_workspaces: self.machine_spaces.list.clone(),
             machine_pins: self.machine_spaces.pins.clone(),
+            closed_machine_folders: {
+                let mut folded: Vec<_> = self.remote_closed.iter().cloned().collect();
+                folded.sort();
+                folded
+            },
+            machine_orders: self.machine_spaces.orders.clone(),
             folded_machines: self.machine_spaces.folded.iter().cloned().collect(),
             command_center,
         }

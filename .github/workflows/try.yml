@@ -1,0 +1,42 @@
+name: Try build
+# Only on this test branch: debug builds with the test driver, as artifacts. Publishes nothing.
+on:
+  push:
+    branches: ["try/**"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            exe: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: .exe
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - if: runner.os == 'Windows'
+        run: cargo --config packaging/windows/cargo-config.toml build --locked -p gentle-shell-gpui -p gentle-shell-server --features gentle-shell-gpui/driver --target ${{ matrix.target }}
+      - if: runner.os == 'macOS'
+        run: cargo build --locked -p gentle-shell-gpui -p gentle-shell-server --features gentle-shell-gpui/driver --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: try-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/debug/gentle-shell-gpui${{ matrix.exe }}
+            target/${{ matrix.target }}/debug/gentle-shell-server${{ matrix.exe }}
+          if-no-files-found: error

@@ -156,6 +156,10 @@ while IFS= read -r line; do
     *'"type":"run"'*) printf '{"type":"agent_start"}\n' ;;
     *'"type":"settle"'*) printf '{"type":"agent_settled","aborted":false}\n' ;;
     *'"type":"latestart"'*) sleep 1; printf '{"type":"agent_start"}\n' ;;
+    # What a server that is back writes to a session it cut.
+    *'"type":"prompt"'*'Automatic message from Gentle Shell'*)
+      printf '%s\n' "${PWD##*/}" >> "$GENTLE_SHELL_SERVER_DIR/agents.continued"
+      printf '{"type":"agent_start"}\n' ;;
     *'"type":"prompt"'*park-older*) older="$id"; continue ;;
     *'"type":"prompt"'*fast-newer*)
       printf '{"type":"response","id":"%s","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "$id"
@@ -5539,6 +5543,247 @@ fn open_in(scratch: &Scratch, client: &Connection, name: &str) -> String {
         .to_string()
 }
 
+/// The folders of the sessions told to go on by themselves, in order.
+fn continued(scratch: &Scratch) -> Vec<String> {
+    let told = std::fs::read_to_string(scratch.0.join("state/agents.continued"));
+    told.unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// `gentle-shell-server continue-interrupted <args>`: what it prints.
+fn continue_interrupted(scratch: &Scratch, args: &[&str]) -> String {
+    let mut command = scratch.command("continue-interrupted");
+    let said = command.args(args).output().unwrap();
+    assert!(said.status.success(), "{said:?}");
+    String::from_utf8(said.stdout).unwrap()
+}
+
+/// Write each command to `session`'s agent, as an attached client.
+fn write_each(client: &Connection, session: &str, commands: &[Value]) {
+    client.send(&relay::attach(session)).unwrap();
+    next(client, "snapshot");
+    for command in commands {
+        client
+            .send(&relay::request(session, "w", command.clone()))
+            .unwrap();
+        assert_eq!(next(client, "response")["record"]["success"], true);
+    }
+}
+
+fn listed_in(client: &Connection, session: &str, state: &str) -> Value {
+    client.send(&json!({"type": "list"})).unwrap();
+    entry_where(client, session, |entry| entry["state"] == state)
+}
+
+fn a_cut_session_goes_on(name: &str, end: impl Fn(&Scratch, Killable)) {
+    let scratch = Scratch::new(name);
+    continue_interrupted(&scratch, &["on"]);
+    let server = Killable::run(&scratch, &[]);
+    let client = scratch.client();
+    let (run, settle) = (json!({"type": "run"}), json!({"type": "settle"}));
+    let cut = open_in(&scratch, &client, "cut");
+    write_each(&client, &cut, std::slice::from_ref(&run));
+    // Its turn ended and what it left in the background didn't.
+    let waits = open_in(&scratch, &client, "waits");
+    write_each(
+        &client,
+        &waits,
+        &[run.clone(), json!({"type": "job"}), settle.clone()],
+    );
+    let rest = open_in(&scratch, &client, "rest");
+    write_each(&client, &rest, &[run, settle.clone()]);
+    listed_in(&client, &cut, "working");
+    listed_in(&client, &waits, "working");
+    listed_in(&client, &rest, "idle");
+    end(&scratch, server);
+    drop(client);
+
+    let server = Killable::run(&scratch, &[]);
+    let client = scratch.client();
+    for session in [&cut, &waits] {
+        let entry = listed_in(&client, session, "working");
+        assert_eq!(entry.get("interrupted"), None, "{entry}");
+    }
+    listed_in(&client, &rest, "idle");
+    let mut told = continued(&scratch);
+    told.sort();
+    assert_eq!(told, ["cut", "waits"]);
+
+    // Once per cut: what ended by itself isn't told again.
+    for session in [&cut, &waits] {
+        write_each(&client, session, std::slice::from_ref(&settle));
+        listed_in(&client, session, "idle");
+    }
+    server.kill();
+    drop(client);
+    let _server = Killable::run(&scratch, &[]);
+    listed_in(&scratch.client(), &cut, "idle");
+    assert_eq!(continued(&scratch).len(), 2);
+}
+
+#[test]
+fn a_session_a_stop_cut_goes_on_by_itself_when_its_owner_let_it() {
+    a_cut_session_goes_on("goes-on-stop", |scratch, _server| {
+        let stopped = scratch.command("stop").output().unwrap();
+        assert!(stopped.status.success());
+    });
+}
+
+#[test]
+fn a_session_a_killed_server_cut_goes_on_by_itself_when_its_owner_let_it() {
+    a_cut_session_goes_on("goes-on-kill", |_, server| server.kill());
+}
+
+#[test]
+fn a_cut_session_stays_as_it_was_unless_its_owner_let_it_go_on() {
+    let scratch = Scratch::new("stays-cut");
+    assert_eq!(continue_interrupted(&scratch, &[]), "off\n");
+    continue_interrupted(&scratch, &["on"]);
+    assert_eq!(continue_interrupted(&scratch, &[]), "on\n");
+    continue_interrupted(&scratch, &["off"]);
+    let server = Killable::run(&scratch, &[]);
+    let client = scratch.client();
+    let cut = open_in(&scratch, &client, "cut");
+    write_each(&client, &cut, &[json!({"type": "run"})]);
+    listed_in(&client, &cut, "working");
+    server.kill();
+    drop(client);
+    let _server = Killable::run(&scratch, &[]);
+    let client = scratch.client();
+    assert_eq!(listed_in(&client, &cut, "idle")["interrupted"], true);
+    // An answer to this one comes after anything written before it.
+    write_each(&client, &cut, &[json!({"type": "settle"})]);
+    assert!(continued(&scratch).is_empty());
+}
+
+/// Left as it was after a stop, it isn't the next one that cut it.
+#[test]
+fn a_session_cut_before_its_owner_let_it_go_on_stays_as_it_was() {
+    let scratch = Scratch::new("stays-old");
+    let server = Killable::run(&scratch, &[]);
+    let client = scratch.client();
+    let old = open_in(&scratch, &client, "old");
+    write_each(&client, &old, &[json!({"type": "run"})]);
+    listed_in(&client, &old, "working");
+    server.kill();
+    drop(client);
+    let server = Killable::run(&scratch, &[]);
+    continue_interrupted(&scratch, &["on"]);
+    let client = scratch.client();
+    let new = open_in(&scratch, &client, "new");
+    write_each(&client, &new, &[json!({"type": "run"})]);
+    listed_in(&client, &new, "working");
+    server.kill();
+    drop(client);
+    let _server = Killable::run(&scratch, &[]);
+    let client = scratch.client();
+    listed_in(&client, &new, "working");
+    assert_eq!(listed_in(&client, &old, "idle")["interrupted"], true);
+    write_each(&client, &old, &[json!({"type": "settle"})]);
+    assert_eq!(continued(&scratch), ["new"]);
+}
+
+/// Left as it was, then asked by its user: what cuts it now counts.
+#[test]
+fn a_session_left_cut_goes_on_when_a_killed_server_cuts_its_next_turn() {
+    let scratch = Scratch::new("cut-again");
+    let server = Killable::run(&scratch, &[]);
+    let client = scratch.client();
+    let cut = open_in(&scratch, &client, "cut");
+    let run = [json!({"type": "run"})];
+    write_each(&client, &cut, &run);
+    listed_in(&client, &cut, "working");
+    server.kill();
+    drop(client);
+    let server = Killable::run(&scratch, &[]);
+    continue_interrupted(&scratch, &["on"]);
+    let client = scratch.client();
+    assert_eq!(listed_in(&client, &cut, "idle")["interrupted"], true);
+    write_each(&client, &cut, &run);
+    listed_in(&client, &cut, "working");
+    server.kill();
+    drop(client);
+    let _server = Killable::run(&scratch, &[]);
+    listed_in(&scratch.client(), &cut, "working");
+    assert_eq!(continued(&scratch), ["cut"]);
+}
+
+/// It is the person who goes on, also after a second restart; once they
+/// answered, the turn is as any other.
+fn a_session_with_a_question_waits(name: &str, end: impl Fn(&Scratch, Killable)) {
+    let scratch = Scratch::new(name);
+    continue_interrupted(&scratch, &["on"]);
+    let server = Killable::run(&scratch, &[]);
+    let client = scratch.client();
+    let asks = [json!({"type": "run"}), json!({"type": "ask", "tag": "q1"})];
+    let open = open_in(&scratch, &client, "open");
+    write_each(&client, &open, &asks);
+    listed_in(&client, &open, "waiting");
+    let answered = open_in(&scratch, &client, "answered");
+    write_each(&client, &answered, &asks);
+    listed_in(&client, &answered, "waiting");
+    client
+        .send(&relay::answer_to(
+            &answered,
+            "q1",
+            &pi_rpc::UiAnswer::Confirmed(true),
+        ))
+        .unwrap();
+    listed_in(&client, &answered, "working");
+    end(&scratch, server);
+    drop(client);
+
+    let server = Killable::run(&scratch, &[]);
+    let client = scratch.client();
+    listed_in(&client, &answered, "working");
+    assert_eq!(listed_in(&client, &open, "idle")["interrupted"], true);
+    write_each(&client, &answered, &[json!({"type": "settle"})]);
+    listed_in(&client, &answered, "idle");
+    server.kill();
+    drop(client);
+    let _server = Killable::run(&scratch, &[]);
+    let client = scratch.client();
+    write_each(&client, &open, &[json!({"type": "settle"})]);
+    assert_eq!(continued(&scratch), ["answered"]);
+}
+
+#[test]
+fn a_session_that_waited_for_an_answer_when_the_server_stopped_waits_for_its_user() {
+    a_session_with_a_question_waits("asked-stop", |scratch, _server| {
+        let stopped = scratch.command("stop").output().unwrap();
+        assert!(stopped.status.success());
+    });
+}
+
+#[test]
+fn a_session_that_waited_for_an_answer_when_the_server_was_killed_waits_for_its_user() {
+    a_session_with_a_question_waits("asked-kill", |_, server| server.kill());
+}
+
+#[test]
+fn a_server_that_keeps_stopping_does_not_start_a_session_for_ever() {
+    let scratch = Scratch::new("goes-on-loop");
+    continue_interrupted(&scratch, &["on"]);
+    let mut server = Killable::run(&scratch, &[]);
+    let client = scratch.client();
+    let cut = open_in(&scratch, &client, "cut");
+    write_each(&client, &cut, &[json!({"type": "run"})]);
+    for _ in 0..3 {
+        listed_in(&scratch.client(), &cut, "working");
+        server.kill();
+        server = Killable::run(&scratch, &[]);
+    }
+    listed_in(&scratch.client(), &cut, "working");
+    server.kill();
+    let _server = Killable::run(&scratch, &[]);
+    let client = scratch.client();
+    assert_eq!(listed_in(&client, &cut, "idle")["interrupted"], true);
+    write_each(&client, &cut, &[json!({"type": "settle"})]);
+    assert_eq!(continued(&scratch).len(), 3);
+}
+
 /// #703: a turn the server's end cut is said to every client that comes
 /// back, until the session runs again; one at rest then has nothing cut.
 fn a_cut_turn_is_told(name: &str, end: impl Fn(&Scratch, Killable)) {
@@ -8609,6 +8854,123 @@ fn ntfy_is_set_kept_owner_only_and_a_test_says_why_it_did_not_go() {
         relay::parse_notify_status(&next(&local, "notify")),
         Some(relay::NotifyStatus::default())
     );
+}
+
+/// A phone-access host with ntfy pointed at a loopback listener, and one
+/// attached session: what ntfy is told shows as connections to the listener.
+fn ntfy_watched_session(name: &str) -> (Scratch, Connection, String, std::net::TcpListener) {
+    let scratch = Scratch::new(name);
+    let started = scratch
+        .command("start")
+        .arg(format!("--web={}", free_port()))
+        .arg("--web-local")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let client = scratch.client();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!(
+        "https://127.0.0.1:{}/gentle-x1",
+        listener.local_addr().unwrap().port()
+    );
+    client
+        .send(&relay::set_ntfy(Some(&relay::NtfySetting {
+            url,
+            token: None,
+        })))
+        .unwrap();
+    next(&client, "notify");
+    client.send(&relay::make_host(&[])).unwrap();
+    web_of(&client);
+    let project = scratch.0.join("project");
+    let session = open_for_sweep(&client, &project);
+    attach_for_sweep(&client, &session);
+    (scratch, client, session, listener)
+}
+
+/// Whether ntfy was told something within `wait`.
+fn told_within(listener: &std::net::TcpListener, wait: Duration) -> bool {
+    let end = std::time::Instant::now() + wait;
+    while std::time::Instant::now() < end {
+        if listener.accept().is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// "Finished" goes out only once the session stayed idle for the grace.
+#[test]
+fn finished_is_told_only_after_the_session_stays_idle_for_the_grace() {
+    let (_scratch, client, session, listener) = ntfy_watched_session("fing");
+    sent(&client, &session, "run", json!({"type": "run"}), "working");
+    sent(
+        &client,
+        &session,
+        "settle",
+        json!({"type": "settle"}),
+        "idle",
+    );
+    assert!(
+        !told_within(&listener, Duration::from_secs(8)),
+        "told early"
+    );
+    assert!(told_within(&listener, Duration::from_secs(6)), "never told");
+}
+
+/// A session that works again during the grace never finished.
+#[test]
+fn finished_is_not_told_when_the_session_works_again_within_the_grace() {
+    let (_scratch, client, session, listener) = ntfy_watched_session("finw");
+    sent(&client, &session, "run", json!({"type": "run"}), "working");
+    sent(
+        &client,
+        &session,
+        "settle",
+        json!({"type": "settle"}),
+        "idle",
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    sent(
+        &client,
+        &session,
+        "again",
+        json!({"type": "run"}),
+        "working",
+    );
+    assert!(!told_within(&listener, Duration::from_secs(13)), "told");
+}
+
+/// The list numbers each session's activity: a new number when what it does
+/// changes, the same one however else the list is sent again.
+#[test]
+fn the_session_list_numbers_a_sessions_activity_and_only_its_changes() {
+    let scratch = Scratch::new("gen");
+    let client = scratch.client();
+    let project = scratch.0.join("project");
+    let session = open_for_sweep(&client, &project);
+    attach_for_sweep(&client, &session);
+    let number = |activity: &str| {
+        client.send(&json!({"type": "list"})).unwrap();
+        entry_where(&client, &session, |entry| entry["state"] == activity)["generation"]
+            .as_u64()
+            .expect("a generation")
+    };
+    let idle = number("idle");
+    assert_eq!(number("idle"), idle);
+    sent(&client, &session, "run", json!({"type": "run"}), "working");
+    let working = number("working");
+    assert!(working > idle);
+    sent(
+        &client,
+        &session,
+        "settle",
+        json!({"type": "settle"}),
+        "idle",
+    );
+    assert!(number("idle") > working);
 }
 
 fn machine(name: &str, fingerprint: &str) -> Value {

@@ -55,6 +55,8 @@ pub(crate) use login::TestLoginConnections;
 pub(crate) use login::{RemoteLogin, open_login};
 pub(crate) use machines::AddMachineError;
 #[cfg(test)]
+pub(crate) use machines::set_session_list;
+#[cfg(test)]
 pub(crate) use machines::set_terminal_list;
 #[cfg(test)]
 pub(crate) use machines::set_this_machine;
