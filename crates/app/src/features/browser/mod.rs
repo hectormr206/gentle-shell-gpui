@@ -243,11 +243,27 @@ const ESCAPE_SCRIPT: &str = r#"addEventListener("keydown",function(e){if(e.key==
 const ESCAPE_MESSAGE: &str = "gentle:escape";
 
 /// A page shows its text long before it finishes loading, which waits for
-/// every image. This tells when its body starts (a slow script can hold the
-/// rest of it), when its HTML is there, and when a stylesheet comes later:
-/// each can change its color scheme.
+/// every image. This tells when its text shows (a slow script can hold the
+/// rest of it) and when its HTML is there, but not while a stylesheet of its
+/// `<head>` keeps it from drawing. It tells again when styles come later: they
+/// can change its color scheme.
 #[cfg(not(target_os = "macos"))]
-const READY_SCRIPT: &str = r#"(function(){if(location.href==="about:blank")return;function ready(){if(window.ipc)window.ipc.postMessage("gentle:ready")}addEventListener("DOMContentLoaded",ready);var body=new MutationObserver(function(){if(document.body&&document.body.firstChild){body.disconnect();ready()}});body.observe(document,{childList:true,subtree:true});document.addEventListener("load",function(e){if(e.target.tagName==="LINK")ready()},true)})()"#;
+const READY_SCRIPT: &str = r#"(function(){
+if(location.href==="about:blank")return;
+var shows=false,styles=document.getElementsByTagName("style"),told=-1,ended=[];
+function held(){
+return Array.prototype.some.call(document.querySelectorAll('head link[rel~="stylesheet" i]'),function(link){
+return !link.sheet&&ended.indexOf(link)<0&&!link.disabled&&matchMedia(link.media).matches})}
+function tell(){
+if(!window.ipc||held())return;
+shows=shows||!!document.body&&document.body.innerText.trim()!=="";
+if(shows){told=styles.length;window.ipc.postMessage("gentle:ready")}}
+var parsed=new MutationObserver(function(){if(told!==styles.length)tell()});
+parsed.observe(document,{childList:true,subtree:true});
+addEventListener("DOMContentLoaded",function(){parsed.disconnect();shows=true;tell()});
+function end(e){if(e.target.tagName==="LINK"){ended.push(e.target);tell()}}
+document.addEventListener("load",end,true);document.addEventListener("error",end,true)
+})()"#;
 
 /// The message [`READY_SCRIPT`] posts.
 #[cfg(not(target_os = "macos"))]
