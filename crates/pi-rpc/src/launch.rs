@@ -242,7 +242,8 @@ fn protected_launcher(launcher: &Path, candidates: &[PathBuf]) -> bool {
 
 /// Resolve `gentle-shell` and build the RPC launch for `cwd`.
 ///
-/// Order: `$GENTLE_SHELL_BIN`, then an install in its own folder
+/// Order: `$GENTLE_SHELL_BIN`, then the one chosen in Configuration
+/// ([`crate::shell_choice`]), then an install in its own folder
 /// ([`bundled_launcher`]), then `gentle-shell` on the PATH, then gentle-ai's
 /// Unix managed install ([`pick_launcher`]). GUI launches
 /// (Finder, a desktop entry) inherit a minimal PATH without the user's Node
@@ -454,13 +455,37 @@ fn launch_spec(
 }
 
 /// `$GENTLE_SHELL_BIN`, when set and not empty.
-fn shell_bin() -> Option<PathBuf> {
+pub(crate) fn shell_env() -> Option<PathBuf> {
     std::env::var_os("GENTLE_SHELL_BIN")
         .filter(|bin| !bin.is_empty())
         .map(PathBuf::from)
 }
 
-/// The `gentle-shell` a launch runs: `bin` (`$GENTLE_SHELL_BIN`), else an
+/// The launcher someone named: `$GENTLE_SHELL_BIN`, else the one chosen in
+/// Configuration.
+fn shell_bin() -> Option<PathBuf> {
+    shell_env().or_else(crate::shell_choice::saved)
+}
+
+/// The `gentle-shell` a terminal runs: the first on the PATH.
+pub(crate) fn launcher_on_path() -> Option<PathBuf> {
+    let home = crate::home::home_dir();
+    find_on_path(|path| which::which_in("gentle-shell", Some(path), &home).ok())
+}
+
+/// The version `launcher` says it is. Blocking: runs it unless it is cached.
+pub(crate) fn launcher_version(launcher: &Path) -> Option<String> {
+    let home = crate::home::home_dir();
+    backend_version(&launch_spec(
+        launcher.to_owned(),
+        &home,
+        search_path(),
+        None,
+        &[],
+    ))
+}
+
+/// The `gentle-shell` a launch runs: `bin` ([`shell_bin`]), else an
 /// install in its own folder ([`Installs::own`]), else the one `on_path`
 /// finds (what the person runs in a terminal), else gentle-ai's Unix managed
 /// install ([`Installs::unix_managed`]). A managed install left behind after
@@ -632,7 +657,7 @@ fn unix_managed_candidates(home: &Path, registered: &[PathBuf]) -> Vec<PathBuf> 
 
 /// Read a regular (non-symlink) UTF-8 file up to `max_bytes`, avoiding
 /// unbounded reads or blocking on special files.
-fn read_bounded_file(path: &Path, max_bytes: u64) -> Option<String> {
+pub(crate) fn read_bounded_file(path: &Path, max_bytes: u64) -> Option<String> {
     use std::io::Read as _;
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() || meta.len() > max_bytes {
@@ -2298,14 +2323,74 @@ fn with_extra(extra: &[PathBuf], base: OsString) -> OsString {
     merge_dirs(extra.iter().cloned().chain(std::env::split_paths(&base))).unwrap_or(base)
 }
 
-/// What the login PATH is read from: the user's shell (`$SHELL`), or on
-/// Windows the registry. A saved login PATH counts only for the same one.
+/// What the login PATH is read from: the user's shell (`$SHELL`, else
+/// [`account_shell`], else `/bin/sh`), or on Windows the registry. A saved
+/// login PATH counts only for the same one.
 fn login_source() -> String {
-    if cfg!(windows) {
-        "registry".into()
-    } else {
-        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
-    }
+    #[cfg(windows)]
+    return "registry".into();
+    #[cfg(not(windows))]
+    std::env::var("SHELL")
+        .ok()
+        .or_else(|| {
+            let shell = account_shell().filter(|shell| gives_login_path(shell))?;
+            shell.into_os_string().into_string().ok()
+        })
+        .unwrap_or_else(|| "/bin/sh".into())
+}
+
+/// Whether `shell` can be asked its login PATH as [`login_shell_path`] does:
+/// csh and tcsh take `-l` only alone, and Nushell doesn't expand `"$PATH"`.
+#[cfg(unix)]
+fn gives_login_path(shell: &Path) -> bool {
+    !shell
+        .file_name()
+        .is_some_and(|name| name == "csh" || name == "tcsh" || name == "nu")
+}
+
+/// The shell the password database gives this account, for a process started
+/// without `$SHELL` (a container, a service). `None` when it is no shell to
+/// log in with ([`is_login_shell`]).
+#[cfg(unix)]
+pub fn account_shell() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // SAFETY: the reentrant lookup writes into this buffer; pw_shell, on a
+    // successful lookup, is a NUL-terminated pointer valid within the buffer.
+    let shell = unsafe {
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut buf = [0u8; 16 * 1024];
+        let mut found = std::ptr::null_mut();
+        if libc::getpwuid_r(
+            libc::geteuid(),
+            entry.as_mut_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut found,
+        ) != 0
+            || found.is_null()
+            || (*found).pw_shell.is_null()
+        {
+            return None;
+        }
+        let shell = std::ffi::CStr::from_ptr((*found).pw_shell);
+        PathBuf::from(std::ffi::OsStr::from_bytes(shell.to_bytes()))
+    };
+    is_login_shell(&shell).then_some(shell)
+}
+
+/// Whether `shell` is an absolute path to a program that can run and isn't
+/// one that refuses logins, as service accounts have (`nologin`, `false`).
+#[cfg(unix)]
+fn is_login_shell(shell: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    shell.is_absolute()
+        && std::fs::metadata(shell)
+            .is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
+        && !shell
+            .file_name()
+            .is_some_and(|name| name == "nologin" || name == "false")
 }
 
 /// Longest a login PATH read (the login shell, or each `reg query`) may run.
@@ -2467,6 +2552,66 @@ mod tests {
     use std::fs::File;
     use std::os::unix::fs::PermissionsExt as _;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn an_account_shell_is_absolute_runs_and_accepts_logins() {
+        let dir = std::env::temp_dir().join(format!("pi-rpc-account-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["fish", "nologin", "false"] {
+            let file = dir.join(name);
+            std::fs::write(&file, "").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(dir.join("text"), "").unwrap();
+        let accepted = |shell: PathBuf| is_login_shell(&shell);
+        let found = [
+            accepted(dir.join("fish")),
+            accepted("fish".into()),
+            accepted(dir.join("gone")),
+            accepted(dir.join("text")),
+            accepted(dir.clone()),
+            accepted(dir.join("nologin")),
+            accepted(dir.join("false")),
+        ];
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, [true, false, false, false, false, false, false]);
+    }
+
+    #[test]
+    fn csh_and_nushell_are_not_asked_their_login_path() {
+        let asked = ["/bin/bash", "/bin/csh", "/bin/tcsh", "/usr/bin/nu"]
+            .map(|shell| gives_login_path(shell.as_ref()));
+        assert_eq!(asked, [true, false, false, false]);
+    }
+
+    /// In a copy of this program: the environment is shared by every test.
+    #[test]
+    fn without_shell_the_login_path_is_read_from_the_accounts() {
+        const CHILD: &str = "PI_RPC_TEST_ACCOUNT_SHELL";
+        if std::env::var_os(CHILD).is_some() {
+            let account = account_shell()
+                .filter(|shell| gives_login_path(shell))
+                .unwrap_or_else(|| "/bin/sh".into());
+            assert_eq!(PathBuf::from(login_source()), account);
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "launch::tests::without_shell_the_login_path_is_read_from_the_accounts",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove("SHELL")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
     #[test]
     fn launcher_args_keep_quoted_paths_with_spaces() {

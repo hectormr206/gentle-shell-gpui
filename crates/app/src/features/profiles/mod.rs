@@ -239,8 +239,7 @@ fn job_row(job: Job) -> String {
     format!("__job:{job:?}")
 }
 
-/// The levels a model of `models` takes; an unknown one takes every level
-/// (`None`).
+/// The levels a model of `models` takes; `None` for an unknown one.
 fn supported_levels(models: &[ModelChoice], model: Option<&str>) -> Option<Vec<&'static str>> {
     let model = model?;
     let choice = models.iter().find(|choice| choice.route_id() == model)?;
@@ -346,6 +345,12 @@ impl ProfilesView {
         self.error.as_deref()
     }
 
+    /// The models its picker lists.
+    #[cfg(all(test, unix))]
+    pub(crate) fn models_listed(&self) -> Vec<String> {
+        self.models.iter().map(ModelChoice::route_id).collect()
+    }
+
     /// Whether the stores are read through the tab's Gentle Shell.
     pub(crate) fn on_rpc(&self) -> bool {
         self.is_rpc()
@@ -438,6 +443,11 @@ impl ProfilesView {
     #[cfg(all(test, unix))]
     pub fn folder(&self) -> PathBuf {
         self.cwd.clone()
+    }
+
+    /// The tab it is opened on, when there is one.
+    pub(crate) fn session(&self) -> Option<&Entity<SessionView>> {
+        self.session.as_ref()
     }
 
     pub fn new(

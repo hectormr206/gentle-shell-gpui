@@ -2,7 +2,8 @@
 
 use serde_json::{Value, json};
 
-use crate::agents::tools::{self, ENGRAM, Hunk, diff, gentle, gentle_args, text};
+use crate::agents::subagents::role;
+use crate::agents::tools::{self, ENGRAM, Hunk, diff, gentle, gentle_args, text, todo_details};
 
 /// The lines around a change that a diff shows, as Pi's does.
 const AROUND: usize = 4;
@@ -34,17 +35,21 @@ pub(super) fn is_of_a_server(call: &Value) -> bool {
     tool == "call_mcp_tool" || tool.starts_with("mcp_")
 }
 
-/// Whether it is a tool of the user's memory that needs no permission. Only
-/// by the whole name of its server: one like it is someone else's.
+/// The tool of the user's memory that `call` calls, if it does. Only by the
+/// whole name of its server: one like it is someone else's.
+pub(super) fn of_engram(call: &Value) -> Option<&str> {
+    let mut servers = [ENGRAM, PLUGINS_ENGRAM].into_iter();
+    servers.find_map(|server| of_server(call, server))
+}
+
+/// Whether it is one of those that need no permission.
 pub(super) fn is_memory(call: &Value) -> bool {
     let input = &call["rawInput"];
     let args = match call["name"].as_str() {
         Some("call_mcp_tool") => &input["Arguments"],
         _ => input,
     };
-    [ENGRAM, PLUGINS_ENGRAM]
-        .into_iter()
-        .any(|server| of_server(call, server).is_some_and(|tool| tools::is_memory(tool, args)))
+    of_engram(call).is_some_and(|tool| tools::is_memory(tool, args))
 }
 
 pub(super) fn is_gentles(call: &Value, server: Option<&str>) -> bool {
@@ -100,7 +105,7 @@ pub(super) fn call<'a>(
         "update_steps" => ("todo", json!({"action": "update"})),
         "invoke_subagent" => (
             "subagent_run",
-            json!({"agent": input["TypeName"], "prompt": input["Prompt"], "label": input["Role"]}),
+            json!({"agent": role(input["TypeName"].as_str(), input["Prompt"].as_str()), "prompt": input["Prompt"], "label": input["Role"]}),
         ),
         "ask_question" => {
             let questions = input["questions"].as_array().into_iter().flatten();
@@ -188,7 +193,7 @@ pub(super) fn details(name: &str, input: &Value, end: &Value) -> Value {
         "todo" => {
             let steps = input["steps"].as_array().into_iter().flatten();
             let steps = steps.map(|s| json!({"title": s["title"], "status": s["status"]}));
-            json!({"gentleTodo": {"tasks": steps.collect::<Vec<_>>()}})
+            todo_details(steps.collect())
         }
         _ => json!({}),
     }

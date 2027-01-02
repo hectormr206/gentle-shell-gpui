@@ -16,7 +16,7 @@ pub(super) const CANCEL_AGENT: &str = "cancel_agent";
 /// The ones of the tools host show and ask the user by themselves. None runs a
 /// program, and Gentle Design writes only under the project's `design`, which
 /// can be a link to elsewhere: gentle-pi follows it.
-const GENTLE: [(&str, &str); 8] = [
+const GENTLE: [(&str, &str); 12] = [
     (RUN_AGENT, RUN),
     (WAIT_AGENT, "subagent_result"),
     (CANCEL_AGENT, "subagent_cancel"),
@@ -25,7 +25,20 @@ const GENTLE: [(&str, &str); 8] = [
     ("gentle_design_comments", "gentle_design_comments"),
     ("ask_user_choice", "ask_user_choice"),
     ("ask_user_question", "ask_user_question"),
+    ("orchestrator_session_id", "orchestrator_session_id"),
+    ("orchestrator_list", "orchestrator_list"),
+    ("orchestrator_consult", "orchestrator_consult"),
+    ("orchestrator_send_message", "orchestrator_send_message"),
 ];
+
+/// The details of a `todo` result: `tasks`, each with the id that Gentle Shell
+/// needs to go on with the list.
+pub(super) fn todo_details(mut tasks: Vec<Value>) -> Value {
+    for (at, task) in tasks.iter_mut().enumerate() {
+        task["id"] = json!(at + 1);
+    }
+    json!({"gentleTodo": {"nextId": tasks.len() + 1, "tasks": tasks}})
+}
 
 /// What the card of a call says when the user stopped the turn.
 pub(super) const STOPPED: &str = "The user stopped the turn.";

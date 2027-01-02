@@ -29,7 +29,7 @@ use crate::features::onboarding::{OnboardingEvent, OnboardingView, Probe};
 use crate::features::palette::{
     Activity, Category, PaletteAction, PaletteEvent, PaletteInput, PaletteView, WorkspaceRow,
 };
-use crate::features::profiles::{ProfilesEvent, ProfilesView, session_models};
+use crate::features::profiles::{ModelChoice, ProfilesEvent, ProfilesView, session_models};
 use crate::features::providers::{ProvidersEvent, ProvidersView};
 use crate::features::review::{ReviewEvent, ReviewView};
 use crate::features::session::{AgentsTab, ForkEvent, ForkView, SessionEvent, SessionView};
@@ -1105,6 +1105,7 @@ impl Workspace {
         if !this.checking_setup {
             this.open_welcome(None, window, cx);
         } else {
+            Self::warn_older_shell(cx);
             let words = crate::features::setup::Words::read(cx);
             cx.spawn_in(window, async move |this, cx| {
                 // Not while the first agent's backend boots: on a cold disk the
@@ -1168,7 +1169,23 @@ impl Workspace {
             prompt,
             url,
             device,
+            by_agent,
         } = request;
+        // The session an agent opens shows in the Command center, and the
+        // user stays there.
+        if by_agent && self.home.is_some() && url.is_none() && device.is_none() {
+            let space = match folder {
+                None if !self.spaces.is_empty() => self.current,
+                folder => {
+                    let folder = folder.unwrap_or_else(|| self.root());
+                    self.workspace_at(folder, cx)
+                }
+            };
+            if prompt.is_some() {
+                self.open_session_behind(space, prompt, window, cx);
+            }
+            return;
+        }
         if let Some(folder) = folder {
             // Only a folder opens nothing to type in: `gsd` typed in the
             // floating terminal leaves the keyboard there.

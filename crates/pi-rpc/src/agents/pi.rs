@@ -7,15 +7,23 @@ use std::io::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
+use gentle_core::profiles::{clamp_level, thinking_levels};
 use serde_json::{Value, json};
 
+use super::desktop::JOBS_UPDATE;
 use super::grants::Grants;
+use super::jobs::Jobs;
 use super::log::Log;
 use super::mcp::{Card, Given};
 use super::profile::Profile;
 use super::subagents::Subagents;
 use super::{Answer, Dialog, Message, Model, Reply, now_ms};
-use crate::desktop_rpc;
+use crate::{desktop_rpc, permission_mode};
+
+/// The mode new sessions begin in now: another one can have changed it.
+fn default_mode() -> &'static str {
+    permission_mode::default_mode().map_or("normal", |mode| mode.id())
+}
 
 /// What a model message used.
 #[derive(Default)]
@@ -100,14 +108,17 @@ pub(super) struct Pi {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub window: Option<u64>,
-    /// The permission mode, in Gentle Shell's names, and the one it began with.
+    /// The permission mode, in Gentle Shell's names.
     pub mode: String,
-    pub default_mode: String,
     /// What the user allowed for the session.
     pub grants: Grants,
     pub running: bool,
     pub compacting: bool,
+    /// How many times the agent could lose what it was told: a compaction, or a
+    /// run that failed.
+    pub losses: u32,
     pub subagents: Subagents,
+    pub jobs: Jobs,
     /// The output is gone: nobody reads any more.
     pub broken: bool,
     /// Nobody reads records: the output is for something else.
@@ -171,11 +182,12 @@ impl Pi {
             effort: None,
             window: None,
             mode: "normal".into(),
-            default_mode: "normal".into(),
             grants: Grants::default(),
             running: false,
             compacting: false,
+            losses: 0,
             subagents: Subagents::default(),
+            jobs: Jobs::default(),
             broken: false,
             silent: false,
             then_effort: None,
@@ -405,6 +417,13 @@ impl Pi {
         self.effort.as_deref().or(chosen).unwrap_or("off")
     }
 
+    /// The effort of the current model for `level`: that one, or the nearest it
+    /// has. None when it has no efforts.
+    pub fn nearest_effort(&self, level: &str) -> Option<String> {
+        let levels = thinking_levels(&self.model_info());
+        (levels != ["off"]).then(|| clamp_level(level, &levels))
+    }
+
     /// The effort changed.
     pub fn effort_is(&mut self, effort: Option<&str>) {
         let before = self.thinking_level().to_string();
@@ -421,21 +440,21 @@ impl Pi {
             return;
         }
         let previous = std::mem::replace(&mut self.mode, mode.into());
-        self.tell_permissions(Some(&previous), source);
+        self.tell_permissions(Some(&previous), source, false);
     }
 
     pub fn permission_state(&self) -> Value {
-        let mut data = json!({"mode": self.mode, "default_mode": self.default_mode});
+        let mut data = json!({"mode": self.mode, "default_mode": default_mode()});
         if self.grants.folder_edits() {
             data["folder_edits"] = json!(true);
         }
         data
     }
 
-    fn tell_permissions(&mut self, previous: Option<&str>, source: &str) {
+    fn tell_permissions(&mut self, previous: Option<&str>, source: &str, persisted: bool) {
         let mut data = self.permission_state();
         data["previous_mode"] = json!(previous.unwrap_or(&self.mode));
-        data["persisted"] = json!(false);
+        data["persisted"] = json!(persisted);
         data["source"] = json!(source);
         self.desktop_event("permission_mode_changed", data);
     }
@@ -464,17 +483,38 @@ impl Pi {
         self.reply(reply, Ok(Value::Null));
     }
 
-    /// The permission mode is now the one the user chose with `reply`.
-    pub fn mode_chosen(&mut self, mode: &str, reply: Reply) {
-        let changed = self.mode != mode;
+    /// The permission mode is now the one the user chose with `reply`, and with
+    /// `persist` the one new sessions begin in. One that can't be saved is this
+    /// session's all the same.
+    pub fn mode_chosen(&mut self, mode: &str, persist: bool, reply: Reply) {
+        let before = default_mode();
         if self.log.chosen_mode.as_deref() != Some(mode) {
             let saved = self.log.mode(mode);
             self.saved(saved);
         }
-        let data = json!({"mode": mode, "default_mode": self.default_mode,
-            "persisted": false, "changed": changed});
+        let chosen = permission_mode::known(mode).filter(|_| persist);
+        let kept = chosen
+            .map(|mode| permission_mode::save_default_mode(&crate::resolve_homes().config, mode));
+        let persisted = matches!(kept, Some(Ok(())));
+        let now = default_mode();
+        let changed = self.mode != mode || now != before;
+        let mut data = json!({"mode": mode, "default_mode": now, "persisted": persisted,
+            "changed": changed});
+        if let Some(Err(error)) = kept {
+            let message = format!("Default permission mode unchanged: {error}");
+            data["persist_error"] = json!({"code": "default_unchanged", "message": message});
+        }
         self.reply(reply, Ok(data));
-        self.mode_is(mode, "desktop");
+        if changed {
+            let previous = std::mem::replace(&mut self.mode, mode.into());
+            self.tell_permissions(Some(&previous), "desktop", persisted);
+        }
+    }
+
+    /// Whether the agent has rules of the profile from now on.
+    pub fn has_rules(&mut self, hold: bool) {
+        let saved = self.log.rules(hold);
+        self.saved(saved);
     }
 
     /// The session's profile is `profile`, from now on.
@@ -488,7 +528,7 @@ impl Pi {
         let before = self.grants.folder_edits();
         let added = self.grants.add(grants);
         if !before && self.grants.folder_edits() {
-            self.tell_permissions(None, "external");
+            self.tell_permissions(None, "external", false);
         }
         added
     }
@@ -497,7 +537,7 @@ impl Pi {
         let before = self.grants.folder_edits();
         self.grants.mode_chosen();
         if before {
-            self.tell_permissions(None, "external");
+            self.tell_permissions(None, "external", false);
         }
     }
 
@@ -519,7 +559,6 @@ impl Pi {
     /// The permission mode it started with.
     pub fn started_in(&mut self, mode: &str) {
         self.mode = mode.into();
-        self.default_mode = mode.into();
     }
 
     /// Tells what the subagents do.
@@ -528,6 +567,11 @@ impl Pi {
         self.widget("gentle-agents", &activity);
         let list = self.subagents.list();
         self.desktop_event("agents_update", list);
+    }
+
+    pub fn publish_jobs(&mut self) {
+        let list = self.jobs.list();
+        self.desktop_event(JOBS_UPDATE, list);
     }
 
     // ── A run ────────────────────────────────────────────────────────────
@@ -898,6 +942,7 @@ impl Pi {
 
     /// The run failed for `error`, which the talk shows.
     pub fn fail(&mut self, error: String) {
+        self.losses += 1;
         self.end_retry(Some(&error));
         self.handed = false;
         self.begin_message();
@@ -1141,6 +1186,7 @@ impl Pi {
 
     fn compaction_end(&mut self, summary: &str, before: u64, after: Option<u64>) -> Value {
         self.compacting = false;
+        self.losses += 1;
         let result = json!({"summary": summary, "tokensBefore": before,
             "estimatedTokensAfter": after});
         self.emit(&json!({"type": "compaction_end", "result": result, "aborted": false}));

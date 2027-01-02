@@ -32,6 +32,10 @@ const EVENTS: [&str; 6] = [
     "rate_limit",
 ];
 
+/// What only an agent that tells its background commands has.
+const LIST_JOBS: &str = "list_jobs";
+pub(super) const JOBS_UPDATE: &str = "jobs_update";
+
 const UNAVAILABLE: &str = "profiles_unavailable";
 const NO_PROFILE: &str = "The session profile is not available in this session";
 /// The longest name of a profile Gentle Shell takes here.
@@ -210,7 +214,12 @@ pub(super) fn request(
     let invalid = |message: &str| (reply("invalid_request"), Err(message.to_string()));
     let (reply, answer) = match request["method"].as_str() {
         Some("capabilities") => {
-            let data = json!({"schema": SCHEMA, "methods": METHODS, "events": EVENTS});
+            let (mut methods, mut events) = (METHODS.to_vec(), EVENTS.to_vec());
+            if agent.has_jobs() {
+                methods.push(LIST_JOBS);
+                events.push(JOBS_UPDATE);
+            }
+            let data = json!({"schema": SCHEMA, "methods": methods, "events": events});
             (reply(""), Ok(data))
         }
         Some("get_snapshot") => {
@@ -232,7 +241,11 @@ pub(super) fn request(
             let mode = params["mode"].as_str().unwrap_or_default();
             if mode.parse::<PermissionMode>().is_ok() {
                 pi.clear_mode_grants();
-                agent.set_mode(mode, reply("permission_unavailable"), pi, link);
+                // Only the user's own choice says so: the server, which tells a
+                // session its mode, doesn't.
+                let persist = params["persist"] == true;
+                let reply = reply("permission_unavailable");
+                agent.set_mode(mode, persist, reply, pi, link);
                 return None;
             }
             invalid("There is no such permission mode")
@@ -246,6 +259,7 @@ pub(super) fn request(
             }
             None => invalid("There are no grants"),
         },
+        Some(LIST_JOBS) if agent.has_jobs() => (reply(""), Ok(pi.jobs.list())),
         Some("list_subagents") => (reply(""), Ok(pi.subagents.list())),
         Some("cancel_subagent") => {
             let id = params["id"].as_str().unwrap_or_default();

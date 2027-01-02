@@ -291,7 +291,7 @@ impl SessionView {
             .turn_since()
             .filter(|_| busy)
             .map(|since| super::clock(since.elapsed()));
-        let helpers = self.helpers();
+        let helpers = self.newest_helpers();
         let marks = h_flex().flex_none().gap_0p5().children(
             helpers
                 .iter()
@@ -490,7 +490,7 @@ impl SessionView {
     /// Each helper with its mark, what it works on, its model and step, and
     /// how long it has run; a click opens its activity.
     fn board_agents(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let helpers = self.helpers();
+        let helpers = self.newest_helpers();
         if helpers.is_empty() {
             return None;
         }
@@ -528,7 +528,7 @@ impl SessionView {
             .label()
             .filter(|label| !label.trim().is_empty())
             .map_or_else(
-                || helper.agent().to_string(),
+                || helper.shown_agent(),
                 |label| gentle_core::text::first_line(label, 60),
             );
         // The model without its provider, then the step it is on.

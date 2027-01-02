@@ -192,18 +192,44 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> PaneId {
         let id = self.alloc_id();
+        let workspace = cx.weak_entity();
+        session.update(cx, |session, _| {
+            session.voice_peers(move |cx| {
+                workspace
+                    .upgrade()
+                    .map_or_else(Vec::new, |ws| ws.read(cx).sessions())
+            });
+        });
         let focus = session.read(cx).composer().read(cx).focus_handle(cx);
         let title = {
             let session = session.clone();
             Rc::new(move |cx: &App| SharedString::from(session.read(cx).title()))
         };
-        let subscriptions = vec![cx.subscribe_in(
-            &session,
-            window,
-            move |this, session, event: &SessionEvent, window, cx| {
-                this.on_session_event(id, session, event, window, cx)
-            },
-        )];
+        // A provider can finish probing or become busy while another
+        // tab is on screen. Only invalidate native composers on a change
+        // of offer, not on every partial or other session update.
+        let mut offer = session.read(cx).voice_offer(cx);
+        let voice = cx.observe(&session, move |this, session, cx| {
+            let next = session.read(cx).voice_offer(cx);
+            if offer != next {
+                offer = next;
+                for peer in this.sessions() {
+                    if peer != session && peer.read(cx).agent().is_some() {
+                        peer.update(cx, |_, cx| cx.notify());
+                    }
+                }
+            }
+        });
+        let subscriptions = vec![
+            voice,
+            cx.subscribe_in(
+                &session,
+                window,
+                move |this, session, event: &SessionEvent, window, cx| {
+                    this.on_session_event(id, session, event, window, cx)
+                },
+            ),
+        ];
         let seen_run = session.read(cx).last_finished().0;
         let mut pane = Pane {
             item: PaneItem {
@@ -329,6 +355,7 @@ impl Workspace {
                     let (view, dir) = (view.clone(), self.docs_skill_dir(cx));
                     view.update(cx, |view, cx| view.set_skill_dir(dir, cx));
                 }
+                self.sync_profile_models(cx);
                 self.sync_marks(cx);
                 if changed {
                     // An open switcher lists every workspace's activity.
@@ -343,10 +370,11 @@ impl Workspace {
             }
             SessionEvent::Activity => self.record_tab_activity(id, cx),
             SessionEvent::Wrote(letter) => {
-                if let Some((view, _)) = &self.command_center {
-                    let key = SessionKey::Pane(id);
-                    view.update(cx, |view, cx| view.heard(&key, session, letter, cx));
-                }
+                let (key, view) = (
+                    SessionKey::Pane(id),
+                    self.listening_command_center(window, cx),
+                );
+                view.update(cx, |view, cx| view.heard(&key, session, letter, cx));
             }
             SessionEvent::UserWrote => {
                 if let Some((view, _)) = &self.command_center {
@@ -355,10 +383,11 @@ impl Workspace {
                 }
             }
             SessionEvent::RanSsh { to, sessions } => {
-                if let Some((view, _)) = &self.command_center {
-                    let key = SessionKey::Pane(id);
-                    view.update(cx, |view, cx| view.ran_ssh(&key, to, sessions, cx));
-                }
+                let (key, view) = (
+                    SessionKey::Pane(id),
+                    self.listening_command_center(window, cx),
+                );
+                view.update(cx, |view, cx| view.ran_ssh(&key, to, sessions, cx));
             }
             SessionEvent::Settled { message, refused } => {
                 // A new session may not be listed there yet.

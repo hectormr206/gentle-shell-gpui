@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 
 use crate::agy::{self, allow_or_deny, want_prompt, with_agy};
-use crate::claude::{answers, asks_permission, with_claude};
+use crate::claude::{answers, asks_permission, say_ok, want_control, with_claude};
 use crate::stand_in::*;
 
 /// What the user's Gentle Shell keeps as the mode of new sessions.
@@ -12,6 +12,10 @@ fn default_is(folder: &Folder, text: &str) {
     let config = folder.dir.join("gentle-ai");
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(config.join("permission-mode.json"), text).unwrap();
+}
+
+fn default_in(folder: &Folder) -> String {
+    folder.read("gentle-ai/permission-mode.json")
 }
 
 fn mode_file(mode: &str) -> String {
@@ -42,8 +46,104 @@ fn a_new_session_begins_in_the_users_default_mode() {
     let folder = with_agy();
     default_is(&folder, &mode_file("super-yolo"));
     let mode = folder.start().desktop("get_permission_mode", json!({}));
-    assert_eq!(mode["data"]["mode"], "yolo", "the nearest it has");
+    assert_eq!(mode["data"]["mode"], "super-yolo");
     assert_eq!(mode["data"]["chosen_mode"], "super-yolo");
+}
+
+/// "Applies now to this conversation and to new ones".
+#[test]
+fn a_mode_chosen_to_be_kept_is_the_one_new_sessions_begin_in() {
+    let claude = with_claude();
+    claude.script(
+        1,
+        &[
+            crate::claude::want_control("set_permission_mode", "m"),
+            crate::claude::say_ok("m", json!({"mode": "default"})),
+        ],
+    );
+    for folder in [claude, with_agy()] {
+        default_is(&folder, &mode_file("yolo"));
+        let mut pi = folder.start();
+        let chosen = json!({"mode": "normal", "persist": true});
+        let answer = pi.desktop("set_permission_mode", chosen);
+        assert_eq!(
+            answer["data"],
+            json!({"mode": "normal", "default_mode": "normal", "persisted": true,
+                "changed": true})
+        );
+        let event = json!({"method": "setWidget", "widgetKey": "gentle-desktop-rpc"});
+        let event = desktop_payload(&pi.until(event));
+        assert_eq!(event["event"], "permission_mode_changed");
+        assert_eq!(event["data"]["persisted"], true);
+        assert_eq!(event["data"]["default_mode"], "normal");
+        let kept: Value = serde_json::from_str(&default_in(&folder)).unwrap();
+        assert_eq!(
+            kept,
+            json!({"schema": "gentle-pi.permission-mode/v1", "mode": "normal"})
+        );
+        pi.finish();
+        let mut pi = folder.start();
+        let mode = pi.desktop("get_permission_mode", json!({}));
+        assert_eq!(mode["data"]["mode"], "normal");
+        assert_eq!(mode["data"]["chosen_mode"], "normal");
+    }
+}
+
+/// As the server tells it when it wakes.
+#[test]
+fn a_mode_only_told_to_a_session_is_no_default() {
+    let folder = with_agy();
+    default_is(&folder, &mode_file("super-yolo"));
+    let mut pi = folder.start();
+    for params in [
+        json!({"mode": "normal"}),
+        json!({"mode": "yolo", "persist": false}),
+    ] {
+        let answer = pi.desktop("set_permission_mode", params);
+        assert_eq!(answer["data"]["persisted"], false);
+        assert_eq!(answer["data"]["default_mode"], "super-yolo");
+        assert_eq!(answer["data"].get("persist_error"), None);
+        assert_eq!(default_in(&folder), mode_file("super-yolo"));
+    }
+    // One it refuses isn't kept either.
+    default_is(&folder, &mode_file("auto"));
+    let refused = json!({"mode": "none", "persist": true});
+    let answer = pi.desktop("set_permission_mode", refused);
+    assert_eq!(answer["ok"], false);
+    assert_eq!(default_in(&folder), mode_file("auto"));
+}
+
+#[test]
+fn a_default_mode_that_cannot_be_saved_still_changes_the_session() {
+    let folder = with_agy();
+    // A file where its folder would be.
+    std::fs::write(folder.dir.join("gentle-ai"), "").unwrap();
+    let mut pi = folder.start();
+    let answer = pi.desktop(
+        "set_permission_mode",
+        json!({"mode": "yolo", "persist": true}),
+    );
+    assert_eq!(answer["ok"], true, "{answer}");
+    let data = &answer["data"];
+    assert_eq!(data["mode"], "yolo");
+    assert_eq!(data["default_mode"], "normal");
+    assert_eq!(data["persisted"], false);
+    assert_eq!(data["persist_error"]["code"], "default_unchanged");
+    let mode = pi.desktop("get_permission_mode", json!({}));
+    assert_eq!(mode["data"]["mode"], "yolo");
+}
+
+#[test]
+fn a_default_mode_that_cannot_be_saved_leaves_no_file_behind() {
+    let folder = with_agy();
+    let config = folder.dir.join("gentle-ai");
+    // A folder where its file would be.
+    std::fs::create_dir_all(config.join("permission-mode.json")).unwrap();
+    let mode = gentle_core::gentle_state::PermissionMode::Yolo;
+    assert!(pi_rpc::save_default_mode(&config, mode).is_err());
+    let left = std::fs::read_dir(&config).unwrap();
+    let left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, ["permission-mode.json"]);
 }
 
 /// Gentle Shell takes such a file for none too.
@@ -368,6 +468,71 @@ fn what_claude_guards_is_allowed_only_with_the_same_path() {
         let is = turn(&wants(now.clone()), grants, None).is_some();
         assert_eq!(is, asked, "{now} after {grants}");
     }
+}
+
+/// Real claude 2.1.358 asks in `bypassPermissions` too, for what it guards:
+/// with a `safetyCheck` and nothing to allow for the session.
+#[test]
+fn in_super_yolo_what_claude_guards_is_not_asked() {
+    let input = json!({"command": "rm -rf $OUT/*"});
+    for (mode, asked) in [("super-yolo", false), ("yolo", true)] {
+        let mut steps = asks_permission("Bash", input.clone(), json!([]));
+        because(
+            &mut steps,
+            &json!({"decision_reason_type": "safetyCheck",
+                "decision_reason_code": "wide_removal"}),
+        );
+        steps.splice(
+            0..0,
+            [
+                want_control("set_permission_mode", "m"),
+                say_ok("m", json!({})),
+            ],
+        );
+        let folder = with_claude();
+        folder.script(1, &steps);
+        let mut pi = folder.start();
+        let chosen = pi.desktop("set_permission_mode", json!({"mode": mode}));
+        assert_eq!(chosen["data"]["mode"], mode);
+        pi.prompt("go");
+        if asked {
+            let dialog = pi.dialog(json!({"value": "Allow once"}));
+            assert_eq!(dialog["options"], json!(["Allow once", "Deny"]));
+        }
+        pi.settled();
+        let dialogs = pi.all("extension_ui_request").into_iter();
+        let dialogs = dialogs.filter(|r| r["method"] == "select").count();
+        assert_eq!(dialogs, usize::from(asked), "{mode}");
+        assert_eq!(
+            folder.answered("r1"),
+            json!({"behavior": "allow", "updatedInput": input}),
+            "{mode}"
+        );
+    }
+}
+
+/// The user chose to be asked again, and claude hasn't answered yet.
+#[test]
+fn on_the_way_out_of_super_yolo_it_is_asked() {
+    let input = json!({"command": "rm -rf $OUT/*"});
+    let mut steps = asks_permission("Bash", input.clone(), json!([]));
+    let is_ask = |step: &Value| step["say"]["request"]["subtype"] == "can_use_tool";
+    let at = steps.iter().position(is_ask).unwrap();
+    steps.insert(at + 1, say_ok("n", json!({})));
+    steps.insert(at, want_control("set_permission_mode", "n"));
+    steps.insert(0, say_ok("m", json!({})));
+    steps.insert(0, want_control("set_permission_mode", "m"));
+    let folder = with_claude();
+    folder.script(1, &steps);
+    let mut pi = folder.start();
+    pi.desktop("set_permission_mode", json!({"mode": "super-yolo"}));
+    pi.prompt("go");
+    let chosen = pi.desktop("set_permission_mode", json!({"mode": "normal"}));
+    assert_eq!(chosen["data"]["mode"], "normal");
+    let dialog = pi.dialog(json!({"value": "Deny"}));
+    assert_eq!(dialog["options"], json!(["Allow once", "Deny"]));
+    pi.settled();
+    assert_eq!(folder.answered("r1")["behavior"], "deny");
 }
 
 /// Real claude 2.1.354 on `npm run other | tee ../t3`: no `blocked_path` nor

@@ -379,6 +379,71 @@ fn the_model_and_effort_change_live() {
     );
 }
 
+/// It goes back to what each model begins with, but the user chose one.
+#[test]
+fn another_model_keeps_the_effort_the_user_chose() {
+    let folder = with_agy();
+    let mut pi = folder.start();
+    let set = |id: &str| json!({"type": "set_model", "provider": "antigravity", "modelId": id});
+    let level = |pi: &mut Translator| pi.get(json!({"type": "get_state"}))["thinkingLevel"].take();
+    pi.get(json!({"type": "set_thinking_level", "level": "xhigh"}));
+    for (model, expected) in [
+        // The nearest of its own, and none when it has none.
+        ("claude-small", "low"),
+        ("solo", "off"),
+        ("gemini-big", "xhigh"),
+    ] {
+        assert_eq!(pi.get(set(model))["id"], model);
+        assert_eq!(level(&mut pi), expected, "{model}");
+    }
+}
+
+/// The effort chosen while the model changes is the last word: the one from
+/// before doesn't come back over it.
+#[test]
+fn an_effort_chosen_while_the_model_changes_stays() {
+    let folder = with_agy();
+    let mut pi = folder.start();
+    let set = |id: &str| json!({"type": "set_model", "provider": "antigravity", "modelId": id});
+    pi.get(json!({"type": "set_thinking_level", "level": "xhigh"}));
+    pi.get(set("claude-small"));
+    let mut big = set("gemini-big");
+    big["id"] = json!("model");
+    pi.send(big);
+    pi.send(json!({"type": "set_thinking_level", "id": "effort", "level": "low"}));
+    let mut left = vec!["model", "effort"];
+    while !left.is_empty() {
+        let answer = pi.until(json!({"type": "response", "success": true}));
+        left.retain(|id| answer["id"] != *id);
+    }
+    assert_eq!(pi.get(json!({"type": "get_state"}))["thinkingLevel"], "low");
+    let last = folder.sent("session/set_config_option").pop().unwrap();
+    assert_eq!(
+        last,
+        json!({"sessionId": SESSION, "configId": "thought_level", "value": "low"})
+    );
+}
+
+#[test]
+fn an_effort_for_a_model_without_them_is_said() {
+    let folder = with_agy();
+    let notes = |effort: &str| {
+        let mut pi = folder.start_with(&["--model", "solo", "--effort", effort]);
+        pi.get(json!({"type": "get_available_models"}));
+        let shown = pi.all("extension_ui_request").into_iter();
+        let shown = shown.filter(|it| it["method"] == "notify");
+        shown
+            .map(|it| (it["notifyType"].clone(), it["message"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let said = (json!("warning"), json!("The solo has no high effort"));
+    assert_eq!(notes("high"), [said]);
+    // It is what the model has.
+    assert_eq!(notes("off"), []);
+    let set = folder.sent("session/set_config_option");
+    assert!(set.iter().all(|it| it["configId"] != "thought_level"));
+}
+
 #[test]
 fn the_permission_mode_changes_live() {
     let folder = with_agy();
@@ -402,12 +467,11 @@ fn the_permission_mode_changes_live() {
         assert_eq!(sent["configId"], "mode");
         assert_eq!(sent["value"], theirs);
     }
+    // It has no such mode: where it asks, and we answer.
     let answer = pi.desktop("set_permission_mode", json!({"mode": "super-yolo"}));
-    assert_eq!(answer["error"]["code"], "permission_unavailable");
-    let error = "Antigravity always asks for some things: use yolo or auto";
-    assert_eq!(answer["error"]["message"], error);
-    let answer = pi.desktop("get_permission_mode", json!({}));
-    assert_eq!(answer["data"]["mode"], "auto");
+    assert_eq!(answer["data"]["mode"], "super-yolo");
+    let sent = folder.sent("session/set_config_option").pop().unwrap();
+    assert_eq!(sent["value"], "default");
     // One agy changed, without a name here: the stricter one.
     pi.prompt("go");
     pi.settled();
@@ -687,6 +751,16 @@ fn its_steps_are_pis_todo() {
             ("Three", "pending")
         ]
     );
+    // Gentle Shell reads this list when it goes on with the conversation.
+    let kept = &end["result"]["details"]["gentleTodo"];
+    let ids: Vec<_> = kept["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| &t["id"])
+        .collect();
+    assert_eq!(ids, [1, 2, 3]);
+    assert_eq!(kept["nextId"], 4);
 }
 
 #[test]
@@ -1184,12 +1258,12 @@ fn subagents_show_apart() {
     assert_eq!(starts[0]["toolName"], "subagent_run");
     assert_eq!(
         starts[0]["args"],
-        json!({"agent": "research", "prompt": "Read it", "label": "Reader"})
+        json!({"agent": "gentle-ai-explore", "prompt": "Read it", "label": "Reader"})
     );
     let end = pi.all("tool_execution_end")[0];
     assert_eq!(
         end["result"]["details"]["gentleAgents"],
-        json!({"taskId": "t1", "agent": "research", "status": "running"})
+        json!({"taskId": "t1", "agent": "gentle-ai-explore", "status": "running"})
     );
     let mut widgets = pi.seen.iter().filter(|r| r["widgetKey"] == "gentle-agents");
     let line = widgets.next_back().unwrap()["widgetLines"][0]
@@ -1528,4 +1602,80 @@ fn an_answer_about_the_limits_in_another_shape_is_left_out() {
     // The first there is: the two before told nothing.
     assert_eq!(limits(&mut pi), told);
     assert_eq!(pi.messages("assistant").len(), 2);
+}
+
+/// As seen with 1.6.7: a command in the background is a call that goes on while
+/// the model does, and a server outlives the turn.
+#[test]
+fn commands_it_leaves_running_are_listed_as_jobs() {
+    let folder = with_agy();
+    let command = |id: &str, more: &Value| {
+        let input = json!({"CommandLine": format!("run {id}"), "WaitMsBeforeAsync": 500});
+        tool(id, "run_command", &with(input, more), &json!({}))
+    };
+    let ended = |id: &str, status: &str, code: Value| {
+        let input = json!({"CommandLine": format!("run {id}")});
+        let more = json!({"sessionUpdate": "tool_call_update", "status": status,
+            "rawOutput": {"output": "x", "exit_code": code}});
+        update(call(id, "run_command", &input, &more))
+    };
+    let none = json!({});
+    folder.script(
+        1,
+        &[
+            want_prompt("p"),
+            used(10),
+            // The model waits for these two, which run at once.
+            command("quick", &none),
+            command("slow", &none),
+            ended("quick", "completed", json!(0)),
+            ended("slow", "completed", json!(0)),
+            used(20),
+            command("build", &json!({"toolSummary": "Build it"})),
+            command("server", &none),
+            used(30),
+            command("bad", &none),
+            said("Waiting"),
+            ended("build", "completed", json!(0)),
+            ended("bad", "failed", json!(3)),
+            used(40),
+            done("p", "end_turn"),
+            want_prompt("p2"),
+            ended("server", "failed", json!(-1)),
+            said("Stopped"),
+            used(50),
+            done("p2", "end_turn"),
+        ],
+    );
+    let mut pi = folder.start();
+    let offered = pi.desktop("capabilities", json!({}));
+    let offers = |list: &str, name: &str| {
+        let names = offered["data"][list].as_array().unwrap();
+        names.contains(&json!(name))
+    };
+    assert!(offers("methods", "list_jobs") && offers("events", "jobs_update"));
+    let listed = |pi: &mut Translator| -> Vec<Value> {
+        let list = pi.desktop("list_jobs", json!({}));
+        let jobs = list["data"]["jobs"].as_array().unwrap().iter();
+        jobs.map(|job| json!([job["id"], job["label"], job["status"], job["exitCode"]]))
+            .collect()
+    };
+    pi.prompt("go");
+    pi.settled();
+    let build = json!(["build", "Build it", "exited", 0]);
+    let bad = json!(["bad", "run bad", "failed", 3]);
+    let server = |status: &str| json!(["server", "run server", status, null]);
+    assert_eq!(
+        listed(&mut pi),
+        [build.clone(), server("running"), bad.clone()]
+    );
+    let cards = pi.all("tool_execution_start").len();
+    pi.prompt("stop it");
+    pi.settled();
+    assert_eq!(listed(&mut pi), [build, server("stopped"), bad]);
+    // It has its card already.
+    assert_eq!((cards, pi.all("tool_execution_start").len()), (5, 5));
+
+    pi.get(json!({"type": "new_session"}));
+    assert!(listed(&mut pi).is_empty());
 }

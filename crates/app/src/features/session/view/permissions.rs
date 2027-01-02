@@ -119,10 +119,13 @@ impl SessionView {
                         let (icon, color) = mode_style(Some(mode));
                         let weak = weak.clone();
                         let is_current = default == Some(mode);
+                        let name = language::text(cx, mode.label_key());
+                        let says = language::text(cx, mode.description_key());
                         h_flex()
                             .id(("mode", i))
+                            .debug_selector(move || mode.id().into())
                             .role(Role::ListBoxOption)
-                            .aria_label(language::text(cx, mode.label_key()))
+                            .aria_label(name.clone())
                             .aria_selected(is_current)
                             // The keyboard's row, apart from the mode in force.
                             .when(i == cursor, |this| this.aria_active_descendant())
@@ -155,13 +158,13 @@ impl SessionView {
                                             .text_size(rems(13. / 16.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(ui::fg())
-                                            .child(language::text(cx, mode.label_key())),
+                                            .child(name),
                                     )
                                     .child(
                                         div()
                                             .text_size(rems(12. / 16.))
                                             .text_color(ui::muted())
-                                            .child(language::text(cx, mode.description_key())),
+                                            .child(says),
                                     ),
                             )
                             .when(is_current, |this| {
@@ -247,8 +250,8 @@ impl SessionView {
                     content,
                     PermissionMode::ALL.len(),
                     move |i, state, window, cx| {
-                        state.dismiss(window, cx);
                         let mode = PermissionMode::ALL[i];
+                        state.dismiss(window, cx);
                         let _ = pick.update(cx, |this, cx| this.choose_mode(mode, window, cx));
                     },
                 );

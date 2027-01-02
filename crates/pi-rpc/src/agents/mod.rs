@@ -20,8 +20,10 @@ mod claude;
 mod desktop;
 mod engine;
 pub mod grants;
+mod guard;
 mod handover;
 mod host;
+mod jobs;
 mod kept;
 mod link;
 mod log;
@@ -39,11 +41,13 @@ mod subagents;
 mod tools;
 mod tools_host;
 mod trust;
+mod workflow;
 
 pub use log::last_agent;
 pub use login::changed as sign_in_changed;
 pub use models::{Refused, offered, translator};
 pub use profile::starting_model;
+pub(crate) use shell::bash;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -121,6 +125,10 @@ struct Options {
     mcp_config: Option<PathBuf>,
     settings: Option<PathBuf>,
     plugin_dir: Option<PathBuf>,
+    /// Engram's plugin and the Engram it runs. A role has none: it isn't who
+    /// talks with the user.
+    engram_plugin: Option<PathBuf>,
+    engram: Option<PathBuf>,
     system_prompt: Option<PathBuf>,
     // For agy.
     gemini_dir: Option<PathBuf>,
@@ -173,6 +181,8 @@ impl Options {
             mcp_config: None,
             settings: None,
             plugin_dir: None,
+            engram_plugin: None,
+            engram: None,
             system_prompt: None,
             gemini_dir: None,
             app_data_dir: None,
@@ -184,12 +194,14 @@ impl Options {
     }
 
     /// Whether its role may use the tool that Pi names `name` and the agent
-    /// `raw`.
-    fn allows(&self, name: &str, raw: &str) -> bool {
+    /// `raw`; `is_engrams`: it is of the user's memory, by its server.
+    fn allows(&self, name: &str, raw: &str, is_engrams: bool) -> bool {
         let Some(tools) = &self.role_tools else {
             // An agent that `run_agent` started starts no other.
             return self.role_prompt.is_none() || name != tools::RUN;
         };
+        // A server's can have the name of one of the agent's own.
+        let of_server = raw.starts_with("mcp_") || raw == "call_mcp_tool";
         tools.iter().any(|tool| match tool.as_str() {
             "mcp" => raw.contains("mcp"),
             // One of a server, or all of its.
@@ -197,8 +209,16 @@ impl Options {
                 let rest = raw.strip_prefix(given);
                 rest.is_some_and(|rest| rest.is_empty() || rest.starts_with("__"))
             }
-            tool => tool == name,
+            tool if tool.starts_with("mem_") => tool == name && is_engrams,
+            tool => tool == name && !of_server,
         })
+    }
+
+    /// Whether it is a role of a `super-yolo` session, by the mode it was
+    /// started with: where the agent can't be left without asking, we answer
+    /// for the user.
+    fn is_super_yolo_role(&self) -> bool {
+        self.role_prompt.is_some() && self.mode.as_deref() == Some(SUPER_YOLO)
     }
 
     /// Sets one of the options that aren't a path.
@@ -243,6 +263,10 @@ impl Options {
             None => harness.claude_settings,
         });
         self.plugin_dir.get_or_insert(harness.claude_plugin);
+        if self.role_prompt.is_none() {
+            self.engram_plugin = harness.claude_engram;
+            self.engram = harness.engram;
+        }
         self.system_prompt.get_or_insert(harness.claude_prompt);
         // Its data folder is relative to its own `gemini`, no other.
         if self.gemini_dir.is_none() {
@@ -443,10 +467,16 @@ trait Agent {
 
     fn set_effort(&mut self, level: &str, reply: Reply, link: &mut Link);
 
-    /// `mode` in Gentle Shell's names (`normal`, `auto`, `yolo`, `super-yolo`).
-    fn set_mode(&mut self, mode: &str, reply: Reply, pi: &mut Pi, link: &mut Link);
+    /// `mode` in Gentle Shell's names (`normal`, `auto`, `yolo`, `super-yolo`);
+    /// with `persist`, also for new sessions.
+    fn set_mode(&mut self, mode: &str, persist: bool, reply: Reply, pi: &mut Pi, link: &mut Link);
 
     fn stop_subagent(&mut self, id: &str, reply: Reply, pi: &mut Pi, link: &mut Link);
+
+    /// Whether it says what it leaves running in the background (`pi.jobs`).
+    fn has_jobs(&self) -> bool {
+        false
+    }
 
     /// The user answered the dialog `pi.ask` gave the id `dialog`.
     fn answered(&mut self, dialog: &str, answer: Answer, pi: &mut Pi, link: &mut Link);
@@ -497,6 +527,9 @@ enum Reply {
         set: Option<String>,
     },
 }
+
+/// The permission mode where nothing asks.
+const SUPER_YOLO: &str = "super-yolo";
 
 /// What the user can answer to a tool that asks for permission.
 const ALLOW: &str = "Allow once";

@@ -235,6 +235,7 @@ if [ "$#" -gt 2 ]; then
   printf 'resume\n' >> bot-launches
 fi
 [ ! -f wrong-home ] || file="$PWD/outside.jsonl"
+[ ! -f slow-start ] || sleep 12
 while IFS= read -r line; do
   case "$line" in
     *'"type":"extension_ui_response"'*) printf '%s\n' "$line" >> bot-answers; continue ;;
@@ -952,6 +953,44 @@ fn bot_run_cold_restore_keeps_the_identity_when_the_conversation_is_unavailable(
     assert_eq!(
         std::fs::read_to_string(project.join("bot-prompts")).unwrap(),
         prompt
+    );
+}
+
+/// Right after the machine or the server starts, an agent may take longer
+/// than usual to say its conversation: the session comes back anyway.
+#[test]
+fn a_bot_session_whose_agent_is_slow_to_start_comes_back_after_a_server_restart() {
+    let scratch = Scratch::new("br-slow");
+    let project = scratch.0.join("project");
+    let (client, bot, assignment) = prepare_bot_run(&scratch);
+    let started = run_request(&client, &bot_run("bot_assignment_start", &bot, &assignment));
+    assert_eq!(started["state"], "delivered");
+    let prompts = std::fs::read_to_string(project.join("bot-prompts")).unwrap();
+    stop_server(&scratch, client);
+    std::fs::write(project.join("slow-start"), "").unwrap();
+    assert!(scratch.command("start").output().unwrap().status.success());
+    // Clients are answered once it is back: a command given meanwhile waits.
+    let shown = scratch.command("status").output().unwrap();
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    assert!(
+        shown.starts_with("running") && shown.contains("; 1 session(s)"),
+        "{shown}"
+    );
+    let client = scratch.client();
+    let status = run_request(
+        &client,
+        &bot_run("bot_assignment_status", &bot, &assignment),
+    );
+    assert_eq!(status["state"], "delivered");
+    assert_eq!(status["sessionAvailable"], true, "{status}");
+    assert_eq!(status["sessionId"], started["sessionId"]);
+    assert_eq!(
+        std::fs::read_to_string(project.join("bot-launches")).unwrap(),
+        "launch\nlaunch\nresume\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("bot-prompts")).unwrap(),
+        prompts
     );
 }
 
@@ -4820,6 +4859,92 @@ fn engram_reads_ignore_proxy_variables() {
         proxied.recv_timeout(Duration::from_millis(300)).is_err(),
         "the proxy was asked"
     );
+}
+
+/// The Engram on this machine's port is read unless it is known to be
+/// another user's (its `/health` names another `instance_id` than `engram
+/// instance-id`, kept once it answers): of that one nothing is sent, and nothing but
+/// `/health` is asked, without the token. `ENGRAM_URL` is read whoever's it
+/// is.
+#[test]
+fn another_users_engram_is_not_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    const OWN: &str = "echo 0123456789abcdef0123456789abcdef";
+    const SAME: &str = r#"{"instance_id":"0123456789abcdef0123456789abcdef"}"#;
+    const OTHER: &str = r#"{"instance_id":"fedcba9876543210fedcba9876543210"}"#;
+    let old = "echo 'unknown command: instance-id'; exit 1";
+    // What `engram instance-id` does, what `/health` says, whether
+    // `ENGRAM_URL` is set, whether it is another user's and whether
+    // `/health` is asked.
+    for (n, (own, health, url, theirs, checked)) in [
+        (OWN, OTHER, false, true, true),
+        (OWN, SAME, false, false, true),
+        (OWN, r#"{"status":"ok"}"#, false, false, true),
+        (old, OTHER, false, false, false),
+        (OWN, OTHER, true, false, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let scratch = Scratch::new(&format!("engramid{n}"));
+        let engram = scratch.0.join("engram");
+        let script = format!("#!/bin/sh\necho \"$@\" >> \"$0.runs\"\n{own}\n");
+        std::fs::write(&engram, script).unwrap();
+        std::fs::set_permissions(&engram, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (port, heard) = stand_in_engram_answering(move |target| {
+            let (status, body) = match target {
+                "/health" => (200, health),
+                target => engram_says(target),
+            };
+            http_answer(status, "", body)
+        });
+        let mut start = scratch.command("start");
+        start
+            .env("ENGRAM_BIN", &engram)
+            .env("ENGRAM_PORT", port.to_string())
+            .env("ENGRAM_HTTP_TOKEN", "secret")
+            .env_remove("ENGRAM_URL");
+        if url {
+            start.env("ENGRAM_URL", format!("http://127.0.0.1:{port}"));
+        }
+        let started = start.output().unwrap();
+        assert!(started.status.success(), "{started:?}");
+        let client = scratch.client();
+        for id in ["m1", "m2"] {
+            client
+                .send(&json!({"type": "engram", "id": id,
+                    "read": {"kind": "recent", "limit": 5}}))
+                .unwrap();
+            let expected = if theirs {
+                json!({"type": "error", "id": id,
+                    "message": "the Engram answering on this machine belongs to another user \
+                                of it; setting a different ENGRAM_PORT for one of the two \
+                                solves it"})
+            } else {
+                json!({"type": "engram_result", "id": id, "status": 200,
+                    "body": [{"id": 1, "title": "one"}]})
+            };
+            assert_eq!(engram_answer(&client), expected, "{own}, {health}, {url}");
+        }
+        let asked = ("GET /health".to_string(), None);
+        let read = (
+            "GET /observations/recent?all_projects=true&limit=5".to_string(),
+            Some("Bearer secret".to_string()),
+        );
+        let mut each = Vec::new();
+        each.extend(checked.then_some(asked));
+        each.extend((!theirs).then_some(read));
+        let heard: Vec<_> = heard.try_iter().collect();
+        assert_eq!(heard, [each.clone(), each].concat(), "{own}, {health}");
+        let runs = std::fs::read_to_string(scratch.0.join("engram.runs")).unwrap_or_default();
+        // Kept once known; asked again while it isn't.
+        let times = match (url, checked) {
+            (true, _) => 0,
+            (_, true) => 1,
+            _ => 2,
+        };
+        assert_eq!(runs, "instance-id\n".repeat(times), "{own}");
+    }
 }
 
 /// Whatever a read's values hold, they stay values of its one fixed path:
@@ -9191,8 +9316,23 @@ fn free_port() -> u16 {
     let start = ((std::process::id() + call * 101) % 10_000) as u16;
     (0..10_000)
         .map(|step| 20_000 + (start + step * 7) % 10_000)
-        .find(|port| std::net::TcpStream::connect(("127.0.0.1", *port)).is_err())
+        .find(|port| !in_use(*port) && std::net::TcpStream::connect(("127.0.0.1", *port)).is_err())
         .expect("a free port")
+}
+
+/// Whether Linux has `port` taken. A container can listen on it and still
+/// refuse a connection from loopback. Only reads: a listener opened to try the
+/// port could live on in a child that another test is forking.
+fn in_use(port: u16) -> bool {
+    let end = format!(":{port:04X}");
+    ["/proc/net/tcp", "/proc/net/tcp6"].iter().any(|table| {
+        std::fs::read_to_string(table).is_ok_and(|table| {
+            let mut local = table
+                .lines()
+                .filter_map(|line| line.split_whitespace().nth(1));
+            local.any(|address| address.ends_with(&end))
+        })
+    })
 }
 
 /// Pair `identity` with `link` on its own thread: the code the device shows

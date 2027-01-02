@@ -361,6 +361,24 @@ impl Default for Models {
     }
 }
 
+impl Models {
+    /// The efforts to choose from, low to high. A model of Claude or
+    /// Antigravity says its own: the levels last read can be another model's.
+    pub(super) fn efforts(&self) -> Vec<String> {
+        let theirs = self.current.as_ref().filter(|model| {
+            gentle_core::profiles::RUN_AGENT_PROVIDERS.contains(&model.provider.as_str())
+        });
+        match theirs {
+            Some(model) => model
+                .thinking_levels
+                .iter()
+                .map(|l| l.to_string())
+                .collect(),
+            None => self.thinking_levels.clone(),
+        }
+    }
+}
+
 /// Context and cost of the session, and its compaction.
 #[derive(Default)]
 pub(super) struct Usage {
@@ -2135,6 +2153,9 @@ pub(in crate::features::session) mod desktop {
             capabilities: Option<Capabilities>,
             confirmed: Confirmed,
             requested: Option<Requested>,
+            /// The last mode picked while another request held the session's
+            /// single slot: [`Self::resume`] sends it.
+            waiting: Option<Requested>,
             /// Bumped per request, so an old timer cannot drop a newer one.
             generation: u64,
             /// The live state was fetched once for this backend.
@@ -2153,6 +2174,7 @@ pub(in crate::features::session) mod desktop {
                     capabilities: None,
                     confirmed: Confirmed::default(),
                     requested: None,
+                    waiting: None,
                     generation: 0,
                     seeded: false,
                 }
@@ -2249,7 +2271,8 @@ pub(in crate::features::session) mod desktop {
 
             /// Request a permission mode change. `persist` is `None` to let the
             /// server default it to `false`; the confirmed state moves only when
-            /// the server answers. Consent is the caller's concern.
+            /// the server answers. Consent is the caller's concern. While
+            /// another request holds the session's single slot, it waits.
             pub(in crate::features::session) fn set_permission_mode(
                 &mut self,
                 session: &mut DesktopSession,
@@ -2268,6 +2291,11 @@ pub(in crate::features::session) mod desktop {
                         ..Applied::default()
                     };
                 }
+                if session.pending().is_some() {
+                    self.waiting = Some(Requested { mode, persist });
+                    return Applied::default();
+                }
+                self.waiting = None;
                 let request = match session.issue_set_permission_mode(mode, persist) {
                     Ok(request) => request,
                     Err(error) => return self.failure(error),
@@ -2280,6 +2308,22 @@ pub(in crate::features::session) mod desktop {
                         generation: self.generation,
                     }],
                     report: None,
+                }
+            }
+
+            /// Send the mode that waited for the shared slot, once it is free.
+            pub(in crate::features::session) fn resume(
+                &mut self,
+                session: &mut DesktopSession,
+            ) -> Applied {
+                if session.pending().is_some() {
+                    return Applied::default();
+                }
+                match self.waiting.take() {
+                    Some(Requested { mode, persist }) => {
+                        self.set_permission_mode(session, mode, persist)
+                    }
+                    None => Applied::default(),
                 }
             }
 
@@ -2383,13 +2427,27 @@ pub(in crate::features::session) mod desktop {
             /// The backend was replaced or exited: nothing it said or numbered
             /// applies. Request ids keep advancing, so a late answer can never
             /// match a new request.
-            pub(in crate::features::session) fn reset(&mut self, session: &mut DesktopSession) {
+            pub(in crate::features::session) fn reset(
+                &mut self,
+                session: &mut DesktopSession,
+            ) -> Applied {
                 session.reset();
                 self.capabilities = None;
                 self.confirmed = Confirmed::default();
                 self.requested = None;
                 self.generation += 1;
                 self.seeded = false;
+                self.drop_waiting()
+            }
+
+            /// Another agent or conversation took the place of the one the
+            /// mode that waits was chosen in: it is reported, as it was never
+            /// sent.
+            pub(in crate::features::session) fn drop_waiting(&mut self) -> Applied {
+                Applied {
+                    report: self.waiting.take().map(|_| Report::NotReady),
+                    ..Applied::default()
+                }
             }
 
             /// Whether the peer offers `method`. Without capabilities nothing
@@ -3570,8 +3628,10 @@ pub(in crate::features::session) mod desktop {
             }
 
             /// The pending timeout for `generation` fired. The request is
-            /// dropped and the timeout is reported rather than disappearing
-            /// silently.
+            /// dropped and the snapshot keeps the timeout, for the Usage
+            /// screen. Only a refresh, which the user asked for, also reports
+            /// it: the tab asks for the first read by itself, and an agent that
+            /// is still starting answers late.
             pub(in crate::features::session) fn expire(
                 &mut self,
                 session: &mut DesktopSession,
@@ -3580,10 +3640,13 @@ pub(in crate::features::session) mod desktop {
                 if generation != self.generation || !owns_pending(session) {
                     return Applied::default();
                 }
+                let asked = session
+                    .pending()
+                    .is_some_and(|(_, method)| method == DesktopMethod::RefreshSubscriptionUsage);
                 self.rollback(session);
                 self.report = Some(Report::Timeout);
                 Applied {
-                    report: Some(Report::Timeout),
+                    report: asked.then_some(Report::Timeout),
                     ..Applied::default()
                 }
             }
@@ -4560,7 +4623,18 @@ pub(in crate::features::session) mod desktop {
                 if generation != self.generation || !owns_pending(session) {
                     return Applied::default();
                 }
+                let read = matches!(
+                    session.pending(),
+                    Some((
+                        _,
+                        DesktopMethod::GetConfig | DesktopMethod::GetProfileBinding
+                    ))
+                );
                 self.rollback(session, ConfigOutcome::Failed(ConfigFailure::Timeout));
+                if read {
+                    // The screen that asked says it, and offers to try again.
+                    return Applied::default();
+                }
                 report(Report::Timeout)
             }
 
@@ -5824,23 +5898,54 @@ mod tests {
     }
 
     #[test]
-    fn permission_refuses_a_second_request_while_one_is_in_flight() {
+    fn permission_chosen_behind_a_request_goes_next_and_the_last_one_wins() {
         let (mut permission, mut session) = permission_ready(&["permission_mode_changed"]);
+        let choose = |permission: &mut Permission, session: &mut DesktopSession, mode| {
+            permission.set_permission_mode(session, mode, Some(true))
+        };
 
-        let first = permission.set_permission_mode(&mut session, PermissionMode::Yolo, None);
+        let first = choose(&mut permission, &mut session, PermissionMode::Yolo);
         assert_eq!(first.sends.len(), 1);
-
-        let second = permission.set_permission_mode(&mut session, PermissionMode::Normal, None);
-        assert!(second.sends.is_empty());
-        assert!(matches!(second.report, Some(PermissionReport::Failure(_))));
-        // The first intent is intact and still pending.
+        for mode in [PermissionMode::Auto, PermissionMode::Normal] {
+            let next = choose(&mut permission, &mut session, mode);
+            assert!(next.sends.is_empty() && next.report.is_none());
+        }
+        // The first intent is intact, and nothing goes out before its answer.
         assert_eq!(
-            permission.requested(),
-            Some(permission::Requested {
-                mode: PermissionMode::Yolo,
-                persist: None,
-            })
+            permission.requested().map(|asked| asked.mode),
+            Some(PermissionMode::Yolo)
         );
+        assert!(permission.resume(&mut session).sends.is_empty());
+
+        let id = first.sends[0].request.request_id().to_string();
+        let answer = set_mode_lines(&id, set_result("yolo", "yolo", true, true));
+        permission.apply(&mut session, &desktop_widget(answer));
+        let next = permission.resume(&mut session);
+        let payload: Value = serde_json::from_str(next.sends[0].request.payload()).unwrap();
+        assert_eq!(
+            payload["params"],
+            json!({"mode": "normal", "persist": true})
+        );
+        assert!(permission.resume(&mut session).sends.is_empty(), "once");
+
+        // One that goes out at once leaves none behind.
+        session.abandon();
+        let asked = session.issue(DesktopMethod::GetSnapshot).unwrap();
+        choose(&mut permission, &mut session, PermissionMode::Yolo);
+        let answer = desktop_widget(snapshot_lines(asked.request_id(), 1));
+        session.accept(&answer).unwrap();
+        let direct = choose(&mut permission, &mut session, PermissionMode::Normal);
+        assert_eq!(direct.sends.len(), 1);
+        session.abandon();
+        assert!(permission.resume(&mut session).sends.is_empty());
+
+        // One that waits is for the agent it was chosen in.
+        let _ = session.issue(DesktopMethod::GetSnapshot);
+        choose(&mut permission, &mut session, PermissionMode::SuperYolo);
+        let dropped = permission.reset(&mut session);
+        assert_eq!(dropped.report, Some(PermissionReport::NotReady));
+        permission.set_capabilities(permission_capabilities(&["set_permission_mode"], &[]));
+        assert!(permission.resume(&mut session).sends.is_empty());
     }
 
     #[test]
@@ -7203,11 +7308,19 @@ mod tests {
                 .is_empty()
         );
 
-        // Its own timer drops the request and reports the timeout.
+        // Its own timer drops the request. The tab asked by itself, so only the
+        // Usage screen says it, not the conversation.
         let timed_out = subscription.expire(&mut session, generation);
         assert!(timed_out.sends.is_empty());
-        assert_eq!(timed_out.report, Some(SubscriptionReport::Timeout));
+        assert_eq!(timed_out.report, None);
         assert!(subscription.snapshot().error.is_some());
+        assert!(!subscription.snapshot().pending);
+
+        // The user's own refresh reports it.
+        let refreshed = subscription.refresh(&mut session);
+        let generation = refreshed.sends[0].generation;
+        let timed_out = subscription.expire(&mut session, generation);
+        assert_eq!(timed_out.report, Some(SubscriptionReport::Timeout));
 
         // A rejected outer prompt rolls back and reports a transport failure.
         let refreshed = subscription.refresh(&mut session);
@@ -8324,7 +8437,7 @@ mod tests {
         );
         assert!(desktop.take_config_outcomes().is_empty());
         let expired = desktop.config_expire(generation);
-        assert_eq!(expired.report, Some(ConfigReport::Timeout));
+        assert_eq!(expired.report, None, "the screen that asked says it");
         assert_eq!(
             desktop.take_config_outcomes(),
             vec![(ticket, ConfigOutcome::Failed(ConfigFailure::Timeout))]

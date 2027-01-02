@@ -14,6 +14,16 @@ use crate::stand_in::*;
 pub const LONG: &str = "60000,60000";
 pub const NONE: &str = "0,0";
 
+/// What follows an agent that a session's `run_agent` or `wait_agent` isn't
+/// done with.
+fn by_itself(id: &str) -> String {
+    format!(
+        "This is not its result: it arrives by itself, in a message, when it ends. Go on with \
+         independent work or end your turn. Call wait_agent with the id {id} only if your next \
+         step can't go on without it, or cancel_agent to stop it."
+    )
+}
+
 /// The extension that asks in Gentle Shell; `asks.test.mjs` is its own test.
 const ASKS: &str = include_str!("../../src/agents/asks.mjs");
 
@@ -137,6 +147,127 @@ fn a_quick_one_answers_with_its_result() {
     assert!(child.agent_ends(1));
 }
 
+/// A session's answers with no time to wait for it, unless a test gives one.
+#[test]
+fn run_agent_answers_at_once() {
+    for kind in ["claude", "agy"] {
+        let child = Folder::of("claude");
+        child.script(0, &holds("Done"));
+        let folder = session(kind, &[&child]);
+        let mut pi = folder.start();
+        let mut mcp = Mcp::of(&folder, &mut pi);
+        let (said, failed) = mcp.run("run_agent", task("explorer", "Look"));
+        let id = id_in(&said);
+        let running = format!("Agent {id} (explorer) is still running. {}", by_itself(&id));
+        assert_eq!((said, failed), (running, false));
+        // One that can't start says so here.
+        let args = json!({"role": "explorer", "task": "x", "provider": "openai", "model": "gpt"});
+        let (said, failed) = mcp.run("run_agent", args);
+        assert!(
+            said.contains("(explorer) failed: it couldn't start: ") && failed,
+            "{said}"
+        );
+        // And isn't told again.
+        pi.get(json!({"type": "get_state"}));
+        assert!(pi.messages("custom").is_empty());
+
+        let tools = mcp.ask("tools/list", json!({}));
+        let tools = mcp.answer(tools)["result"]["tools"].take();
+        let about = tools[0]["description"].as_str().unwrap();
+        assert!(
+            about.contains(
+                "Answers at once with its id. Its result arrives by itself, in a message"
+            ),
+            "{about}"
+        );
+        assert!(
+            about.contains("go on with independent work or end your turn"),
+            "{about}"
+        );
+        assert!(
+            about.contains("wait_agent only when your next step can't go on without"),
+            "{about}"
+        );
+    }
+}
+
+/// Nobody calls `wait_agent`: a question reaches the user, and a result and a
+/// failure reach the session's agent once it is idle.
+#[test]
+fn what_runs_in_the_background_arrives_by_itself() {
+    for kind in ["claude", "agy"] {
+        let child = Folder::of("claude");
+        let mut steps = Vec::new();
+        asks(&mut steps, "Bash", json!({"command": "ls"}));
+        // It asks once the session's turn is over.
+        steps.insert(1, json!({"file": "go"}));
+        child.script(1, &steps);
+        let error = json!({"say": {"type": "result", "subtype": "error", "is_error": true,
+            "errors": ["No credit left"]}});
+        child.script(2, &[want_user("p"), error]);
+        let folder = session(kind, &[&child]);
+        let turns: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .flat_map(|turn| match kind {
+                "agy" => vec![
+                    agy::want_prompt(turn),
+                    agy::said("Ok"),
+                    agy::done(turn, "end_turn"),
+                ],
+                _ => vec![want_user("p"), claude::replay("p"), claude::done(0.0)],
+            })
+            .collect();
+        folder.script(1, &turns);
+        let heard = || match kind {
+            "agy" => folder.prompts().pop().unwrap(),
+            _ => {
+                let mut sent = folder.received_users();
+                sent.pop().unwrap()["content"].as_str().unwrap().into()
+            }
+        };
+        let mut pi = folder.start();
+        let mut mcp = Mcp::of(&folder, &mut pi);
+        pi.prompt("go");
+        let id = id_in(&mcp.run("run_agent", task("explorer", "One")).0);
+        pi.settled();
+
+        std::fs::write(child.dir.join("go"), "").unwrap();
+        let asked = question(&mut pi);
+        assert_eq!(asked["title"], "explorer: Allow Bash? ls", "{kind}");
+        answer(&mut pi, &asked, "Allow once");
+        pi.settled();
+        assert_eq!(
+            heard(),
+            format!("Agent {id} (explorer) finished.\n\nallow"),
+            "{kind}"
+        );
+
+        let id = id_in(&mcp.run("run_agent", task("explorer", "Two")).0);
+        pi.settled();
+        assert_eq!(
+            heard(),
+            format!("Agent {id} (explorer) failed: No credit left"),
+            "{kind}"
+        );
+    }
+}
+
+/// Gentle Shell hears of no agent by itself: its `run_agent` waits for them.
+#[test]
+fn gentle_shells_run_agent_still_waits_for_the_result() {
+    let folder = session("claude", &[]);
+    let sessions = folder.dir.join("sessions").display().to_string();
+    let args = json!(["gentle-shell", "--mode", "rpc", "--sessions", sessions]);
+    let mut pi = Translator::spawn(&folder, &args.to_string());
+    crate::engine::ask(&mut pi, "l", "tools/list", json!({}));
+    let tools = crate::engine::reply(&mut pi, "l")["result"]["tools"].take();
+    let about = tools[0]["description"].as_str().unwrap();
+    assert!(
+        about.contains("Answers with its result when it is quick"),
+        "{about}"
+    );
+}
+
 #[test]
 fn a_long_one_gives_its_id_and_is_waited_for() {
     let child = Folder::of("claude");
@@ -146,11 +277,7 @@ fn a_long_one_gives_its_id_and_is_waited_for() {
     let mut mcp = Mcp::of(&folder, &mut pi);
     let (said, failed) = mcp.run("run_agent", task("explorer", "Look"));
     let id = id_in(&said);
-    let next = format!(
-        "This is not its result: call wait_agent with the id {id} to get it, or cancel_agent to \
-         stop it."
-    );
-    let running = format!("Agent {id} (explorer) is still running. {next}");
+    let running = format!("Agent {id} (explorer) is still running. {}", by_itself(&id));
     assert_eq!((said, failed), (running.clone(), false));
     assert_eq!(mcp.run("wait_agent", json!({"id": id})), (running, false));
     std::fs::write(child.dir.join("go"), "").unwrap();
@@ -274,6 +401,40 @@ fn it_can_be_cancelled() {
     assert_eq!(mcp.run("cancel_agent", json!({"id": id})), expected);
     assert_eq!(mcp.run("wait_agent", json!({"id": id})), expected);
     assert!(child.agent_ends(1));
+}
+
+/// Nobody says how the tool it was at ended.
+#[test]
+fn one_stopped_has_no_tool_under_way() {
+    use gentle_core::activity::ThreadItem;
+    let child = Folder::of("claude");
+    let mut steps = vec![want_user("p"), claude::replay("p")];
+    let find = claude::tool("t1", "Glob", json!({"pattern": "*.rs"}));
+    steps.extend(claude::message("m", &[find]));
+    steps.push(json!({"file": "go"}));
+    child.script(0, &steps);
+    let folder = session("claude", &[&child]);
+    let mut pi = folder.start_with(&["--wait-ms", NONE]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let id = id_in(&mcp.run("run_agent", task("explorer", "Look")).0);
+    listed(&mut pi, |agents| agents[0]["activeTool"].is_string());
+    let under_way = |pi: &Translator| {
+        let mut drawn = pi.seen.iter().filter(|r| r["widgetKey"] == "gentle-agents");
+        let line = drawn.next_back().unwrap()["widgetLines"][0].to_owned();
+        let line = line.as_str().unwrap().to_string();
+        let activity = gentle_core::activity::parse(&[line]).unwrap();
+        let ThreadItem::Tool {
+            running, is_error, ..
+        } = activity.tasks[0].thread.items[0]
+        else {
+            panic!("{activity:?}");
+        };
+        (running, is_error)
+    };
+    assert_eq!(under_way(&pi), (true, false));
+    pi.desktop("cancel_subagent", json!({"id": id}));
+    listed(&mut pi, |agents| are(agents, &["cancelled"]));
+    assert_eq!(under_way(&pi), (false, true), "it never finished");
 }
 
 #[test]
@@ -535,8 +696,10 @@ fn a_call_waits_longer_for_the_user_and_says_that_they_see_the_question() {
         said,
         format!(
             "Agent {id} (explorer) hasn't finished: the user already sees its question \
-             \"Allow Bash? ls\" and hasn't answered yet. Don't end your turn and don't ask the \
-             user to tell you: call wait_agent with the id {id} now, which goes on waiting."
+             \"Allow Bash? ls\" and hasn't answered yet. Don't ask the user to tell you: its \
+             result arrives by itself once they answer. Go on with independent work or end your \
+             turn. Call wait_agent with the id {id} only if your next step can't go on without \
+             it."
         )
     );
     assert!(!failed);
@@ -1007,57 +1170,182 @@ fn antigravity_is_refused_what_the_role_does_not_have() {
     );
 }
 
-/// The mode of claude's `--permission-mode` for `role` when the session is in
-/// `mode`.
-#[test]
-fn it_starts_in_the_sessions_mode_but_one_that_cannot_write_always_asks() {
-    let child = Folder::of("claude");
-    child.script(0, &answers("Hi"));
-    let folder = session("claude", &[&child]);
-    // It says yes to every mode.
+/// A session's claude that says yes to `times` changes of mode.
+fn takes_modes(folder: &Folder, times: usize) {
     let mut steps = Vec::new();
-    for n in 0..3 {
+    for n in 0..times {
         let name = format!("s{n}");
         steps.push(claude::want_control("set_permission_mode", &name));
         steps.push(claude::say_ok(&name, json!({})));
     }
     folder.script(1, &steps);
+}
+
+/// Claude has whole MCP servers: only our answer keeps a role from their other
+/// tools, so a role with a list that has some never starts where claude
+/// wouldn't ask us.
+#[test]
+fn it_starts_in_the_sessions_mode_whether_it_writes_or_not() {
+    let child = Folder::of("claude");
+    child.script(0, &answers("Hi"));
+    let folder = session("claude", &[&child]);
+    role(&folder, "looker", "tools: read, mcp__git__status");
+    role(&folder, "keeper", "tools: read, edit, mem_save");
+    takes_modes(&folder, 3);
     let mut pi = folder.start_with(&["--wait-ms", LONG]);
     let mut mcp = Mcp::of(&folder, &mut pi);
     let mut start = 0;
-    for (mode, theirs) in [
-        ("normal", "default"),
-        ("auto", "auto"),
-        ("yolo", "acceptEdits"),
-        ("super-yolo", "bypassPermissions"),
+    for (mode, theirs, asked) in [
+        ("normal", "default", "default"),
+        ("auto", "auto", "acceptEdits"),
+        ("yolo", "acceptEdits", "acceptEdits"),
+        ("super-yolo", "bypassPermissions", "default"),
     ] {
         if mode != "normal" {
             let answer = pi.desktop("set_permission_mode", json!({"mode": mode}));
             assert_eq!(answer["ok"], true, "{answer}");
         }
-        for (role, expected) in [("worker", theirs), ("explorer", "default")] {
+        for (role, expected, tools) in [
+            ("worker", theirs, "Read,Edit,Write,Bash"),
+            ("explorer", theirs, "Read,Grep,Bash"),
+            ("looker", asked, "Read"),
+            ("keeper", asked, "Read,Edit"),
+        ] {
             start += 1;
             mcp.run("run_agent", task(role, "x"));
             let got = args(&child, start);
             let given = after(&got, "--permission-mode");
             assert_eq!(given, Some(expected), "{role} in {mode}");
+            // Its limits are the same in any mode.
+            assert_eq!(after(&got, "--tools"), Some(tools));
+            let agents = after(&got, "--disallowedTools");
+            assert_eq!(agents, Some("Agent,Task,Workflow"));
+            assert!(got.iter().any(|arg| arg == "--strict-mcp-config"));
         }
     }
 }
 
 #[test]
-fn antigravity_starts_in_the_nearest_mode_that_asks() {
+fn in_super_yolo_claude_is_answered_by_the_tools_of_the_role() {
+    let child = Folder::of("claude");
+    let tools = [
+        ("mcp__git__status", "allow"),
+        ("mcp__git__push", "deny"),
+        // A server's tool isn't the role's own of that name.
+        ("mcp__git__read", "deny"),
+        ("Write", "deny"),
+    ];
+    let scripts = tools.iter().map(|(tool, _)| *tool);
+    for (at, tool) in scripts.chain(["mcp__git__status"]).enumerate() {
+        let mut steps = Vec::new();
+        asks(&mut steps, tool, json!({"file_path": "/a"}));
+        child.script(at + 1, &steps);
+    }
+    let mut steps = Vec::new();
+    let questions = json!({"questions": [{"question": "Which?", "header": "W",
+        "multiSelect": false, "options": [{"label": "A"}, {"label": "B"}]}]});
+    asks(&mut steps, "AskUserQuestion", questions);
+    child.script(6, &steps);
+    let folder = session("claude", &[&child]);
+    role(&folder, "looker", "tools: read, mcp__git__status");
+    takes_modes(&folder, 3);
+    let mut pi = folder.start_with(&["--wait-ms", LONG]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    let mode = |pi: &mut Translator, mode: &str| {
+        let answer = pi.desktop("set_permission_mode", json!({"mode": mode}));
+        assert_eq!(answer["ok"], true, "{answer}");
+    };
+    mode(&mut pi, "super-yolo");
+    for (tool, expected) in tools {
+        let (said, _) = mcp.run("run_agent", task("looker", "x"));
+        assert!(
+            said.ends_with(&format!("finished.\n\n{expected}")),
+            "{tool}: {said}"
+        );
+    }
+    assert!(pi.seen.iter().all(|record| record["method"] != "select"));
+    // One that starts once the session is lowered asks again.
+    mode(&mut pi, "normal");
+    let a = mcp.call("run_agent", task("looker", "x"));
+    let asked = question(&mut pi);
+    answer(&mut pi, &asked, "Deny");
+    assert!(mcp.result(a).0.ends_with("deny"));
+    // What claude asks the user is the user's to answer.
+    mode(&mut pi, "super-yolo");
+    let b = mcp.call("run_agent", task("looker", "x"));
+    let asked = question(&mut pi);
+    assert!(
+        asked["title"].as_str().unwrap().contains("Which?"),
+        "{asked}"
+    );
+    answer(&mut pi, &asked, "A");
+    assert!(mcp.result(b).0.ends_with("allow"));
+}
+
+/// Claude still asks there for a rule of the project's, what it guards or a
+/// policy without that mode.
+#[test]
+fn in_super_yolo_claude_is_answered_without_a_server_too() {
+    let child = Folder::of("claude");
+    for (start, tool) in [(1, "Bash"), (2, "Write")] {
+        let mut steps = Vec::new();
+        asks(
+            &mut steps,
+            tool,
+            json!({"command": "ls", "file_path": "/a"}),
+        );
+        child.script(start, &steps);
+    }
+    let folder = session("claude", &[&child]);
+    takes_modes(&folder, 1);
+    let mut pi = folder.start_with(&["--wait-ms", LONG]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    pi.desktop("set_permission_mode", json!({"mode": "super-yolo"}));
+    for expected in ["allow", "deny"] {
+        let (said, _) = mcp.run("run_agent", task("explorer", "x"));
+        let expected = format!("finished.\n\n{expected}");
+        assert!(said.ends_with(&expected), "{said}");
+    }
+    assert!(pi.seen.iter().all(|record| record["method"] != "select"));
+}
+
+#[test]
+fn one_that_waited_its_turn_starts_in_the_mode_there_is_then() {
+    let child = Folder::of("claude");
+    child.script(1, &holds("First"));
+    child.script(2, &answers("Second"));
+    let folder = session("claude", &[&child]);
+    takes_modes(&folder, 2);
+    let mut pi = folder.start_with(&["--wait-ms", "0,60000"]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    pi.desktop("set_permission_mode", json!({"mode": "super-yolo"}));
+    mcp.run("run_agent", task("worker", "1"));
+    assert!(soon(|| child.starts() == 1));
+    let second = id_in(&mcp.run("run_agent", task("worker", "2")).0);
+    listed(&mut pi, |agents| are(agents, &["running", "queued"]));
+    pi.desktop("set_permission_mode", json!({"mode": "normal"}));
+    std::fs::write(child.dir.join("go"), "").unwrap();
+    let (said, _) = mcp.run("wait_agent", json!({"id": second}));
+    assert!(said.ends_with("finished.\n\nSecond"), "{said}");
+    let modes = [1, 2].map(|start| args(&child, start));
+    let modes = modes
+        .each_ref()
+        .map(|args| after(args, "--permission-mode"));
+    assert_eq!(modes, [Some("bypassPermissions"), Some("default")]);
+}
+
+/// It has no option for the tools, so one with a list never starts where it
+/// would use another without asking us.
+#[test]
+fn antigravity_starts_in_the_nearest_mode_that_keeps_the_roles_tools() {
     let child = with_agy();
     child.script(0, &agy::answers("Hi"));
     let folder = session("claude", &[&child]);
     role(&folder, "editor", "tools: read, edit");
-    role(&folder, "shell", "tools: edit, powershell");
-    let mut steps = Vec::new();
-    for name in ["s0", "s1"] {
-        steps.push(claude::want_control("set_permission_mode", name));
-        steps.push(claude::say_ok(name, json!({})));
-    }
-    folder.script(1, &steps);
+    role(&folder, "writer", "tools: write, bash");
+    role(&folder, "keeper", "tools: edit, write, bash, mem_save");
+    role(&folder, "free", "description: Has them all");
+    takes_modes(&folder, 4);
     let (root, _) = harness(&folder);
     let mut pi = folder.start_with(&["--wait-ms", LONG, "--harness", &root]);
     let mut mcp = Mcp::of(&folder, &mut pi);
@@ -1070,17 +1358,210 @@ fn antigravity_starts_in_the_nearest_mode_that_asks() {
         let set = set.into_iter().filter(|set| set["configId"] == "mode");
         set.map(|mut set| set["value"].take()).collect::<Vec<_>>()
     };
+    // The stand-in is in `default` already: then nothing is set.
+    let stays: [&str; 0] = [];
     pi.desktop("set_permission_mode", json!({"mode": "auto"}));
-    assert_eq!(modes(&mut mcp, "worker"), ["auto"]);
-    assert_eq!(modes(&mut mcp, "shell"), ["auto"]);
-    // It has no commands, and in `auto` agy wouldn't ask for them.
-    assert_eq!(modes(&mut mcp, "editor"), ["accept-edits"]);
+    assert_eq!(modes(&mut mcp, "free"), ["auto"]);
+    for mode in ["auto", "yolo", "super-yolo"] {
+        pi.desktop("set_permission_mode", json!({"mode": mode}));
+        // In `super-yolo` they stay where it asks the most, for us to answer.
+        let edits: &[&str] = match mode {
+            "super-yolo" => &stays,
+            _ => &["accept-edits"],
+        };
+        for role in ["worker", "keeper"] {
+            assert_eq!(modes(&mut mcp, role), edits, "{role} in {mode}");
+        }
+        // It wouldn't ask for the change the role doesn't have.
+        for role in ["explorer", "editor", "writer"] {
+            assert_eq!(modes(&mut mcp, role), stays, "{role} in {mode}");
+        }
+    }
+    assert_eq!(modes(&mut mcp, "free"), stays);
+}
+
+/// The steps of an agy that asks for each of `calls`, as `r1`, `r2`…
+fn agy_asks(calls: &[Value]) -> Vec<Value> {
+    let mut steps = vec![agy::want_prompt("p")];
+    for (at, call) in calls.iter().enumerate() {
+        let id = format!("r{}", at + 1);
+        let mut call = call.clone();
+        call["toolCallId"] = json!(format!("t{}", at + 1));
+        steps.push(
+            json!({"say": {"jsonrpc": "2.0", "id": id, "method": "session/request_permission",
+            "params": {"sessionId": "s-1", "toolCall": call, "options": agy::allow_or_deny()}}}),
+        );
+        steps.push(json!({"want": {"id": id}}));
+    }
+    steps.extend([agy::said("Done"), agy::done("p", "end_turn")]);
+    steps
+}
+
+/// What the agy of `child` was answered to its request `id`.
+fn chosen(child: &Folder, id: &str) -> Value {
+    child.reply_to(id)["result"]["outcome"]["optionId"].take()
+}
+
+/// It names the memory's tool as its own whatever server has it.
+fn memory_of(server: &str) -> Value {
+    json!({"name": "call_mcp_tool", "kind": "other", "rawInput":
+        {"ServerName": server, "ToolName": "mem_save", "Arguments": {"title": "x"}}})
+}
+
+#[test]
+fn antigravity_has_one_of_the_changes_without_the_other() {
+    let child = with_agy();
+    let calls = [
+        json!({"name": "edit_file", "kind": "edit",
+            "rawInput": {"Path": "/a", "Target": "x", "Replacement": "y"}}),
+        json!({"name": "write_file", "kind": "edit", "rawInput": {"Path": "/a", "Content": "x"}}),
+    ];
+    child.script(0, &agy_asks(&calls));
+    let folder = session("claude", &[&child]);
+    role(&folder, "editor", "tools: read, edit");
+    takes_modes(&folder, 1);
+    let (root, _) = harness(&folder);
+    let mut pi = folder.start_with(&["--wait-ms", LONG, "--harness", &root]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
     pi.desktop("set_permission_mode", json!({"mode": "super-yolo"}));
-    assert_eq!(modes(&mut mcp, "worker"), ["accept-edits"]);
-    assert!(
-        modes(&mut mcp, "explorer").is_empty(),
-        "it stays where it asks"
+    let ask = json!({"role": "editor", "task": "x", "provider": "antigravity"});
+    let (said, _) = mcp.run("run_agent", ask);
+    assert!(said.ends_with("finished.\n\nDone"), "{said}");
+    assert_eq!(
+        [chosen(&child, "r1"), chosen(&child, "r2")],
+        ["allow", "deny"]
     );
+    assert!(pi.seen.iter().all(|record| record["method"] != "select"));
+}
+
+#[test]
+fn only_the_users_engram_is_the_memory_of_a_role_in_antigravity() {
+    let child = with_agy();
+    let servers = ["engram", "gentle-ai-engram_engram", "other"];
+    child.script(0, &agy_asks(&servers.map(memory_of)));
+    let folder = session("claude", &[&child]);
+    role(&folder, "keeper", "tools: read, mem_save");
+    takes_modes(&folder, 1);
+    let (root, _) = harness(&folder);
+    let mut pi = folder.start_with(&["--wait-ms", LONG, "--harness", &root]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    pi.desktop("set_permission_mode", json!({"mode": "super-yolo"}));
+    let ask = json!({"role": "keeper", "task": "x", "provider": "antigravity"});
+    let (said, _) = mcp.run("run_agent", ask);
+    assert!(said.ends_with("finished.\n\nDone"), "{said}");
+    let given = ["r1", "r2", "r3"].map(|id| chosen(&child, id));
+    assert_eq!(given, ["allow", "allow", "deny"]);
+    assert!(pi.seen.iter().all(|record| record["method"] != "select"));
+}
+
+/// Its settings could have a server of that name.
+#[test]
+fn in_super_yolo_a_server_is_asked_for_where_a_project_can_have_its_own() {
+    let child = with_agy();
+    let run = json!({"name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "ls"}});
+    child.script(0, &agy_asks(&[run, memory_of("engram")]));
+    let mut folder = session("claude", &[&child]);
+    // agy loads it, as the home is the repository; it needs no trust.
+    let home = folder.dir.join("home");
+    for (dir, file) in [(".git", "HEAD"), (".agents", "mcp_config.json")] {
+        std::fs::create_dir_all(home.join(dir)).unwrap();
+        std::fs::write(home.join(dir).join(file), "{}").unwrap();
+    }
+    folder.work = home.join("work");
+    std::fs::create_dir_all(&folder.work).unwrap();
+    folder.home = Some(home);
+    role(&folder, "keeper", "tools: bash, mem_save");
+    takes_modes(&folder, 1);
+    let (root, _) = harness(&folder);
+    let mut pi = folder.start_with(&["--wait-ms", LONG, "--harness", &root]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    pi.desktop("set_permission_mode", json!({"mode": "super-yolo"}));
+    let ask = json!({"role": "keeper", "task": "x", "provider": "antigravity"});
+    let call = mcp.call("run_agent", ask);
+    // Within a time: when it isn't asked, no question comes.
+    assert!(soon(|| child
+        .received()
+        .iter()
+        .any(|line| line["id"] == "r1")));
+    let asked = question(&mut pi);
+    assert_eq!(chosen(&child, "r1"), "allow");
+    answer(&mut pi, &asked, "Deny");
+    assert!(mcp.result(call).0.ends_with("Done"));
+    assert_eq!(chosen(&child, "r2"), "deny");
+}
+
+#[test]
+fn in_super_yolo_antigravity_is_answered_by_the_tools_of_the_role() {
+    let child = with_agy();
+    let run = json!({"toolCallId": "t1", "name": "run_command", "kind": "execute",
+        "rawInput": {"CommandLine": "touch a", "Cwd": "/elsewhere"}});
+    let write = json!({"toolCallId": "t2", "name": "write_file", "kind": "edit",
+        "rawInput": {"Path": "/a", "Content": "x"}});
+    // A server's tool isn't the role's own of that name.
+    let server = json!({"toolCallId": "t3", "name": "call_mcp_tool", "kind": "other",
+        "rawInput": {"ServerName": "x", "ToolName": "bash", "Arguments": {}}});
+    let mut steps = vec![agy::want_prompt("p")];
+    for (id, call) in [("r1", &run), ("r2", &write), ("r3", &server)] {
+        steps.push(
+            json!({"say": {"jsonrpc": "2.0", "id": id, "method": "session/request_permission",
+            "params": {"sessionId": "s-1", "toolCall": call, "options": agy::allow_or_deny()}}}),
+        );
+        steps.push(json!({"want": {"id": id}}));
+    }
+    steps.extend([agy::said("Done"), agy::done("p", "end_turn")]);
+    child.script(0, &steps);
+    let folder = session("claude", &[&child]);
+    takes_modes(&folder, 2);
+    let (root, _) = harness(&folder);
+    let mut pi = folder.start_with(&["--wait-ms", LONG, "--harness", &root]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    pi.desktop("set_permission_mode", json!({"mode": "super-yolo"}));
+    let ask = json!({"role": "explorer", "task": "x", "provider": "antigravity"});
+    let (said, _) = mcp.run("run_agent", ask.clone());
+    assert!(said.ends_with("finished.\n\nDone"), "{said}");
+    for (id, option) in [("r1", "allow"), ("r2", "deny"), ("r3", "deny")] {
+        let outcome = json!({"outcome": "selected", "optionId": option});
+        let given = child.reply_to(id);
+        assert_eq!(given["result"], json!({"outcome": outcome}), "{id}");
+    }
+    assert!(pi.seen.iter().all(|record| record["method"] != "select"));
+    // One that starts once the session is lowered asks again.
+    pi.desktop("set_permission_mode", json!({"mode": "normal"}));
+    let a = mcp.call("run_agent", ask);
+    let asked = question(&mut pi);
+    answer(&mut pi, &asked, "Deny");
+    assert!(mcp.result(a).0.ends_with("Done"));
+}
+
+/// The nearest that each has, as the profiles show it: the next one up, else
+/// down.
+#[test]
+fn an_effort_its_program_doesnt_have_is_the_nearest() {
+    let (claude, agy) = (Folder::of("claude"), with_agy());
+    claude.script(0, &answers("Hi"));
+    agy.script(0, &agy::answers("Hi"));
+    let folder = session("claude", &[&claude, &agy]);
+    role(&folder, "calm", "thinking: off\ntools: read");
+    role(&folder, "eager", "thinking: max\ntools: read");
+    let (root, _) = harness(&folder);
+    let mut pi = folder.start_with(&["--wait-ms", LONG, "--harness", &root]);
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    mcp.run("run_agent", task("calm", "x"));
+    assert_eq!(after(&args(&claude, 1), "--effort"), Some("low"));
+    for (role, expected) in [("calm", "low"), ("eager", "xhigh")] {
+        let before = agy.sent("session/set_config_option").len();
+        let ask = json!({"role": role, "task": "x", "provider": "antigravity",
+            "model": "gemini-big"});
+        let (said, failed) = mcp.run("run_agent", ask);
+        assert!(!failed, "{said}");
+        let set = agy.sent("session/set_config_option").split_off(before);
+        let set = set.iter().find(|set| set["configId"] == "thought_level");
+        assert_eq!(
+            set.map(|set| &set["value"]),
+            Some(&json!(expected)),
+            "{role}"
+        );
+    }
 }
 
 /// Seen in agy 1.5.17: after a no it ends its turn without a word.
@@ -1267,6 +1748,12 @@ fn any_other_provider_runs_in_gentle_shell() {
     assert!(asks);
     assert!(env.contains("GENTLE_SHELL_CHILD_MODE=normal\n"));
     assert!(env.contains("GENTLE_PI_AGENTS_CHILD=1\n"));
+    let cursor = env
+        .lines()
+        .find_map(|line| line.strip_prefix("GENTLE_CURSOR_AGENT=child-agent-"))
+        .expect("a child invoking the desktop commands needs its own cursor");
+    assert_eq!(cursor.len(), 8);
+    assert!(cursor.bytes().all(|c| c.is_ascii_hexdigit()));
     assert!(env.contains("GENTLE_PI_PATH_CONSENT_PARENT_ASKS=1\n"));
     assert!(env.contains("GENTLE_SHELL_INTERACTIVE_HOST=0\n"));
     assert!(env.contains("GENTLE_PI_PARENT_SUPER_YOLO=0\n"));
@@ -1296,16 +1783,19 @@ fn any_other_provider_runs_in_gentle_shell() {
         assert!(asks && env.contains("GENTLE_SHELL_CHILD_MODE=yolo\n"));
         assert!(env.contains("GENTLE_PI_PARENT_SUPER_YOLO=0\n"));
     }
+    // One that can't write too, still with only its tools.
+    let (env, asks) = run(&mut mcp, &mut pi, "explorer");
+    assert!(asks && env.contains("GENTLE_SHELL_CHILD_MODE=yolo\n"));
+    assert!(env.contains("GENTLE_PI_PARENT_SUPER_YOLO=0\n"));
+    // But where nothing does, and with no other tool.
     pi.desktop("set_permission_mode", json!({"mode": "super-yolo"}));
-    let (env, asks) = run(&mut mcp, &mut pi, "worker");
-    assert!(!asks && env.contains("GENTLE_PI_PARENT_SUPER_YOLO=1\n"));
-    // One that can't write asks for its commands there too.
-    for role in ["explorer", "nothing"] {
+    for role in ["worker", "explorer", "nothing"] {
         let (env, asks) = run(&mut mcp, &mut pi, role);
-        assert!(asks && env.contains("GENTLE_SHELL_CHILD_MODE=normal\n"));
-        assert!(env.contains("GENTLE_PI_PARENT_SUPER_YOLO=0\n"));
+        assert!(!asks && env.contains("GENTLE_PI_PARENT_SUPER_YOLO=1\n"));
     }
     let got = args(&shell, 6);
+    assert_eq!(after(&got, "--tools"), Some("read,grep,bash"));
+    let got = args(&shell, 7);
     assert!(got.contains(&"--no-tools".to_string()), "{got:?}");
 }
 
@@ -1508,4 +1998,113 @@ fn they_end_when_the_session_changes() {
     pi.get(json!({"type": "new_session"}));
     assert!(child.agent_ends(1));
     assert!(listed(&mut pi, |_| true).is_empty());
+}
+
+/// A turn that takes the prompt and answers it.
+fn turn() -> [Value; 3] {
+    [want_user("p"), claude::replay("p"), claude::done(0.0)]
+}
+
+#[test]
+fn the_agent_hears_once_of_one_the_user_cancels() {
+    let child = Folder::of("claude");
+    child.script(0, &holds("Never said"));
+    let folder = session("claude", &[&child]);
+    folder.script(1, &[turn(), turn(), turn()].concat());
+    let mut pi = folder.start();
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    pi.prompt("go");
+    let id = id_in(&mcp.run("run_agent", task("explorer", "Look")).0);
+    pi.settled();
+    assert!(soon(|| child.starts() == 1));
+    pi.desktop("cancel_subagent", json!({"id": id}));
+    pi.settled();
+    assert!(child.agent_ends(1));
+    // Nothing more comes before the user's next message.
+    pi.prompt("again");
+    pi.settled();
+    let report =
+        format!("Agent {id} (explorer) was cancelled: the user stopped it. It didn't finish.");
+    let cards = pi.messages("custom");
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0]["customType"], "gentle-agents.result");
+    assert_eq!(cards[0]["content"], report);
+    let users = folder.received_users();
+    assert_eq!(users.len(), 3, "{users:?}");
+    assert!(users[1].to_string().contains(&report), "{users:?}");
+}
+
+#[test]
+fn one_the_agent_cancels_is_answered_and_not_told_again() {
+    let child = Folder::of("claude");
+    child.script(0, &holds("Never said"));
+    let folder = session("claude", &[&child]);
+    folder.script(1, &[turn(), turn()].concat());
+    let mut pi = folder.start();
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    pi.prompt("go");
+    let id = id_in(&mcp.run("run_agent", task("explorer", "Look")).0);
+    pi.settled();
+    let (said, _) = mcp.run("cancel_agent", json!({"id": id}));
+    assert!(said.contains("was cancelled: you asked for it."), "{said}");
+    pi.prompt("again");
+    pi.settled();
+    assert!(pi.messages("custom").is_empty());
+    let users = folder.received_users();
+    assert_eq!(users.len(), 2, "{users:?}");
+}
+
+/// An agent of the conversation ends during a turn of it that never does, and
+/// `leave` changes to another conversation, which must hear nothing of it.
+fn hears_nothing_of_another(leave: impl Fn(&std::path::Path) -> Value) {
+    let child = Folder::of("claude");
+    child.script(0, &answers("OLD SECRET RESULT"));
+    let folder = session("claude", &[&child]);
+    folder.script(1, &turn());
+    folder.script(
+        2,
+        &[
+            want_user("p"),
+            claude::replay("p"),
+            json!({"file": "never"}),
+        ],
+    );
+    folder.script(3, &turn());
+    let mut pi = folder.start();
+    let mut mcp = Mcp::of(&folder, &mut pi);
+    // A saved conversation to come back to, then the one that has the agent.
+    pi.prompt("first");
+    pi.settled();
+    let first = pi.file();
+    pi.get(json!({"type": "new_session"}));
+    pi.prompt("go");
+    let id = id_in(&mcp.run("run_agent", task("explorer", "Look")).0);
+    listed(&mut pi, |agents| are(agents, &["completed"]));
+    pi.get(leave(&first));
+    pi.prompt("again");
+    pi.settled();
+    // A result left over would be told as soon as that turn ends, before
+    // anything else is answered.
+    pi.get(json!({"type": "get_state"}));
+    assert!(
+        pi.messages("custom").is_empty(),
+        "{:?}",
+        pi.messages("custom")
+    );
+    let users = folder.received_users();
+    assert_eq!(users.len(), 3, "{users:?}");
+    assert!(!json!(users).to_string().contains("OLD SECRET RESULT"));
+    // Nor can its agent ask for it, by its id or by what there is.
+    let (said, failed) = mcp.run("wait_agent", json!({"id": id}));
+    assert!(failed && said.ends_with("None was started."), "{said}");
+}
+
+#[test]
+fn a_new_conversation_does_not_get_the_results_of_the_one_before() {
+    hears_nothing_of_another(|_| json!({"type": "new_session"}));
+}
+
+#[test]
+fn a_resumed_conversation_does_not_get_the_results_of_the_one_left() {
+    hears_nothing_of_another(|first| json!({"type": "switch_session", "sessionPath": first}));
 }

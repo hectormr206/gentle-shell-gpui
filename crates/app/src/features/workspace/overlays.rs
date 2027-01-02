@@ -208,6 +208,52 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Say in the bell, once the first agents had time to start, when agents
+    /// run an older Gentle Shell than the terminal's: nothing else would.
+    pub(super) fn warn_older_shell(cx: &mut Context<Self>) {
+        use gentle_core::backend::Backend;
+        if cfg!(test) || crate::features::backend::saved() != Backend::Local {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            executor.timer(std::time::Duration::from_secs(15)).await;
+            let behind = executor
+                .spawn(async {
+                    let installs = pi_rpc::shell_choice::Installs::here()?;
+                    Some((installs.behind()?, installs.forced))
+                })
+                .await;
+            let Some((versions, forced)) = behind else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.notice_older_shell(&versions, forced, cx)
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn notice_older_shell(
+        &mut self,
+        versions: &(String, String),
+        forced: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let message = crate::features::settings::shell_install::behind_text(versions, forced, cx);
+        self.notices.update(cx, |store, cx| {
+            store.push(
+                gentle_core::transcript::NoticeLevel::Warning,
+                message,
+                "Gentle Shell".into(),
+                None,
+                std::time::Instant::now(),
+            );
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     /// "Open keymap file": creates it from the template when missing (never
     /// overwrites), then opens it in the file viewer.
     fn open_keymap_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1298,7 +1344,8 @@ impl Workspace {
     /// The conversations of `machine` (this computer with none) the window
     /// has open, by id, each with its tab: the ones its agents show or are
     /// about to, those of the tabs not built yet, and, with no tab so far,
-    /// the ones a session is being started for on that machine.
+    /// the ones a session is being started for on that machine. Not those of
+    /// a stopped tab whose session closed there: it can't go on with them.
     fn shown_on(&self, machine: Option<&str>, cx: &App) -> Vec<(String, Option<SessionKey>)> {
         let mut agents: Vec<_> = self
             .panes
@@ -1309,6 +1356,10 @@ impl Workspace {
                     .remote_session()
                     .and_then(|at| another_machine(at, cx))
                     == machine
+            })
+            .filter(|(_, agent)| {
+                let dead = |at| agent.stopped() && all_sessions::closed_there(at, cx);
+                !(machine.is_some() && agent.remote_session().is_some_and(dead))
             })
             .filter_map(|(pane, agent)| Some((pane, agent.conversation_id()?.to_string())))
             .collect();
@@ -1469,16 +1520,43 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let models = self
-            .active_session()
-            .map(|t| session_models(t.read(cx)))
-            .unwrap_or_default();
         let session = self.active_session();
+        let models = self.profile_models(session.as_ref(), cx);
+        // Its list comes while the screen is open.
+        if session.is_none() && models.is_empty() {
+            self.follow_one_here(window, cx);
+        }
         let view = cx.new(|cx| ProfilesView::new(cwd, models, session, window, cx));
         if let Some(profile) = profile {
             view.update(cx, |view, cx| view.show_profile(profile, cx));
         }
         self.show_profiles(view, window, cx);
+    }
+
+    /// The models Profiles lists on `session`: its agent's. On none, those an
+    /// agent of this computer offers, where its profiles are: any has them all.
+    fn profile_models(&self, session: Option<&Entity<SessionView>>, cx: &App) -> Vec<ModelChoice> {
+        if let Some(session) = session {
+            return session_models(session.read(cx));
+        }
+        let agents = self.panes.keys().filter_map(|id| {
+            let agent = self.pane_agent(*id, cx)?;
+            let agent = agent.read(cx);
+            let models = session_models(agent);
+            (!models.is_empty() && agent.runs_here()).then_some((id, models))
+        });
+        // The same one each time, so that their order stays.
+        let first = agents.min_by_key(|(id, _)| **id);
+        first.map(|(_, models)| models).unwrap_or_default()
+    }
+
+    /// Give the open Profiles the models there are now.
+    pub(super) fn sync_profile_models(&self, cx: &mut Context<Self>) {
+        let Some((Overlay::Profiles(view), _)) = &self.overlay else {
+            return;
+        };
+        let models = self.profile_models(view.read(cx).session(), cx);
+        view.update(cx, |view, cx| view.set_models(models, cx));
     }
 
     /// Show the profiles library `view`, which reads and edits the active
@@ -1529,6 +1607,8 @@ impl Workspace {
             },
         );
         self.show_overlay(Overlay::Profiles(view), subscription, window, cx);
+        // The composer's switch read them before.
+        self.sync_profile_models(cx);
     }
 
     /// Configuration on its Updates page, for the title-bar update pill.
@@ -1826,7 +1906,7 @@ impl Workspace {
         let subscription = cx.subscribe_in(
             &view,
             window,
-            |this, _, event: &ProvidersEvent, window, cx| match event {
+            |this, providers, event: &ProvidersEvent, window, cx| match event {
                 ProvidersEvent::Close => {
                     this.close_overlay(window, cx);
                     // Signed in from the welcome screen: back to its sequence.
@@ -1860,7 +1940,14 @@ impl Workspace {
                     if machine.is_none()
                         && let Some(view) = &this.resume_welcome
                     {
-                        view.update(cx, |view, cx| view.check_again(cx));
+                        let agy = pi_rpc::remote::relay::Agent::Antigravity;
+                        let signed_in = providers.read(cx).signed_in_here(agy);
+                        view.update(cx, |view, cx| {
+                            if signed_in {
+                                view.antigravity_signed_in(cx);
+                            }
+                            view.check_again(cx)
+                        });
                     }
                     let here = gentle_core::remote_machines::THIS_MACHINE;
                     let changed = machine.as_deref().unwrap_or(here);

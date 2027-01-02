@@ -1,11 +1,13 @@
 //! A tab row's right-click menu as it is drawn: lines, order, separators,
 //! greyed items, and what picking one does.
 
+use super::tab_order::Choice;
 use super::tab_panel::TabMenu;
 use super::view::tests::workspace_window;
 use super::{Tab, TabState, Workspace};
 use crate::features::workspaces::{SavedPane, SavedTab};
 use crate::shared::pane::{PaneKind, PaneTree};
+use gentle_core::workspaces::TabOrder;
 use gpui_kit::{Context, Entity, TestAppContext, VisualTestContext, Window, point, px};
 
 fn draw(cx: &mut VisualTestContext) {
@@ -183,6 +185,8 @@ fn unbuilt(id: usize) -> Tab {
 fn a_tab_rows_items_pin_move_and_close(cx: &mut TestAppContext) {
     let (ws, mut cx) = workspace_window(cx);
     let cx = &mut cx;
+    // Drawn in the order they are saved.
+    cx.update(|_, cx| cx.set_global(Choice(TabOrder::Manual)));
     // In a workspace not shown, closing builds no neighbour.
     ws.update(cx, |ws, _| {
         ws.spaces[1].tabs = vec![unbuilt(1), unbuilt(2), unbuilt(3)]

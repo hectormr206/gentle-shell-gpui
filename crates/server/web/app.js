@@ -33,6 +33,9 @@ function ui(name, vars = {}) {
   // In one pass: what a value says is never taken for a place or a pattern.
   return fill(text, vars);
 }
+// The permission modes, from the one that asks the most, in the app's words.
+const MODES = ['normal', 'auto', 'yolo', 'super-yolo'];
+const modeText = (mode, what = '') => (words || botTexts)?.[`session.permissions.mode_${mode.replace('-', '_')}${what}`] ?? mode;
 const fill = (text, vars) => text.replace(/\{(\w+)\}/g, (all, k) => (k in vars ? String(vars[k]) : all));
 
 // ---------------------------------------------------------------------------
@@ -354,7 +357,7 @@ function showBanner() {
 // POSTs and GETs, with the host's refusal as the error
 
 // `why` something failed, with what to do when the session couldn't start in
-// its permission mode: the phone never chooses one.
+// its permission mode: it doesn't run, so it takes none from here.
 const withMode = (why) => (/\bit was put to sleep again:/.test(why) ? `${sentence(why)} ${ui('mode_refused')}` : why);
 
 async function request(url, body) {
@@ -681,7 +684,7 @@ function joined(texts) {
 }
 
 // Whether a subagent or a background process is still going.
-const isLiveAgent = (a) => /run|queue|start|active/i.test(String(a?.status || ''));
+const isLiveAgent = (a) => /run|queue|start|active|wait/i.test(String(a?.status || ''));
 const isLiveJob = (j) => /run/i.test(String(j?.status || ''));
 
 const percentText = (p) => (typeof p === 'number' && Number.isFinite(p) ? `${Math.round(p)}%` : '—');
@@ -1010,8 +1013,7 @@ function profilesSheet({ machine, session, ask, readModels, loadingMore, readPro
         const drawn = [];
         if (keys.includes(rules.ORCHESTRATOR) && rules.skipsRdd(config)) drawn.push(h('p', { class: 'line warn' }, ui('profiles_no_rdd')));
         if (keys.some((name) => rules.takesEffort(config, name))) {
-          const some = keys.map((name) => levels(rules.jobRoute(config, [name]).entry.model));
-          const offered = rules.THINKING_LEVELS.filter((level) => some.some((takes) => !takes || takes.includes(level)));
+          const offered = rules.offeredLevels(config, edit.base.config, keys, levels);
           const takes = model === rules.MIXED ? null : levels(model);
           const level = takes && thinking && thinking !== rules.MIXED ? rules.clampLevel(thinking, takes) : thinking ?? null;
           const choice = (value, text) => h('button', { type: 'button', 'aria-pressed': String(value === level), 'data-key': `effort ${value}`, onclick: () => set(rules.setThinking(edit.draft.config, keys, value, levels)) }, text);
@@ -3693,7 +3695,7 @@ export function toolLine(item) {
   }
   const line = (v) => (typeof v === 'string' ? firstLine(v) : '');
   const subject = PATH_TOOLS.has(item.name) ? basename(toolSubject(item.name, a))
-    : item.name === 'subagent_run' ? line(a.label) || line(a.prompt) || line(a.task) || line(a.agent)
+    : item.name === 'subagent_run' ? line(a.label) || line(a.prompt) || line(a.task) || line(shownAgent(a.agent))
       : toolSubject(item.name, a);
   return { name: toolTitle(item.name), subject, result };
 }
@@ -3995,18 +3997,24 @@ function sentFiles(paths) {
 // How the desktop shows an extension's message (`customType`, `details`):
 // its title, a badge with its tone, and whether its text is markdown, read
 // from the top, or read from the end (a job's output).
+/** An agent as people read it: Gentle Shell's own by its job (`Verify` for `gentle-ai-verify`). */
+export function shownAgent(agent) {
+  const job = typeof agent === 'string' && agent.startsWith('gentle-ai-') ? agent.slice('gentle-ai-'.length) : '';
+  return job ? job[0].toUpperCase() + job.slice(1) : agent;
+}
+
 export function customLook(kind, details) {
   const d = details && typeof details === 'object' ? details : {};
   switch (kind) {
     case 'gentle-agents.result': {
       const a = d.gentleAgents || {};
       const status = typeof a.status === 'string' ? a.status : '';
-      return { title: a.agent || 'Agent answer', badge: status.replace(/_/g, ' '), tone: !status || status === 'completed' ? 'ok' : 'bad', body: 'markdown' };
+      return { title: shownAgent(a.agent) || 'Agent answer', badge: status.replace(/_/g, ' '), tone: !status || status === 'completed' ? 'ok' : 'bad', body: 'markdown' };
     }
     case 'gentle-agents.message':
     case 'gentle-agents.orchestrator-message': {
       const agent = d.gentleAgents?.agent;
-      return { title: agent ? `Message from ${agent}` : 'Message', badge: '', tone: 'info', body: 'head' };
+      return { title: agent ? `Message from ${shownAgent(agent)}` : 'Message', badge: '', tone: 'info', body: 'head' };
     }
     case 'gentle-jobs.notice': {
       const j = d.gentleJobs || {};
@@ -5632,7 +5640,7 @@ export function conversation(machineId, sessionId) {
         row(ui('details_folder'), session?.cwd ? pathView(session.cwd) : ''),
         row(ui('details_model'), model ? modelName(model) : ''),
         row(ui('details_next'), session?.nextModel ? listedName(session.nextModel) || withNames(session.nextModel) : ''),
-        row(ui('details_permissions'), bar.mode)),
+        row(ui('details_permissions'), bar.mode && modeText(bar.mode))),
       c.ended || c.gone ? null
         : h('button', { class: 'btn sec warn', type: 'button', onclick: () => {
           sheet.close();
@@ -5740,7 +5748,11 @@ export function conversation(machineId, sessionId) {
     }
     if (said?.event === 'profile_binding_changed') readProfile();
     else if (said?.event === 'profile_applied') refreshAgent();
-    else if (said?.event === 'permission_mode_changed') bar.mode = said.data?.mode || null;
+    else if (said?.event === 'permission_mode_changed') {
+      bar.mode = said.data?.mode || null;
+      bar.modeSaid = said;
+      drawBar();
+    }
   }
 
   let profileChip = null;
@@ -5757,6 +5769,7 @@ export function conversation(machineId, sessionId) {
       items.push(next ? chip('brain', `${name} → ${next}`, ui('model_next', { model: name, next }), showModels, 'next') : chip('brain', name, `Model: ${name}. Change it`, showModels));
     }
     if (thinking && !unknown.has('set_thinking_level')) items.push(chip('gauge', thinking, `Effort: ${thinking}. Change it`, showLevels));
+    if (bar.mode && offers('set_permission_mode')) items.push(chip('shield', modeText(bar.mode), ui('mode_chip', { mode: modeText(bar.mode) }), showModes, bar.mode === 'super-yolo' ? 'warn' : ''));
     if (!unknown.has('get_session_stats')) items.push(chip('gauge', percentText(bar.percent), `Context used: ${percentText(bar.percent)}. Session stats`, showStats, bar.percent >= 80 ? 'warn' : ''));
     profileChip = null;
     if (offers('get_config')) {
@@ -5937,7 +5950,11 @@ export function conversation(machineId, sessionId) {
     try {
       levels = (await command({ type: 'get_available_thinking_levels' }))?.data?.levels;
     } catch { /* the defaults */ }
-    levels = Array.isArray(levels) && levels.length ? levels : ['off', 'minimal', 'low', 'medium', 'high'];
+    if (!Array.isArray(levels) || !levels.length) {
+      const model = bar.model || c.state?.model;
+      const theirs = rules.SUBSCRIPTIONS.includes(model?.provider);
+      levels = theirs ? rules.supportedLevels([model], `${model.provider}/${model.id}`) : ['off', 'minimal', 'low', 'medium', 'high'];
+    }
     const current = bar.thinking ?? c.state?.thinkingLevel;
     const sheet = openSheet('Effort', h('div', { class: 'levels', role: 'group', 'aria-label': 'Effort' }, levels.map((level) => h('button', {
       type: 'button', 'aria-pressed': String(level === current),
@@ -5952,6 +5969,27 @@ export function conversation(machineId, sessionId) {
         }
       },
     }, level))));
+  }
+
+  function showModes() {
+    const sheet = openSheet(ui('details_permissions'), [
+      h('div', { class: 'opts', role: 'radiogroup', 'aria-label': ui('details_permissions') }, MODES.map((mode) => h('button', {
+        class: 'opt compact', type: 'button', role: 'radio', 'aria-checked': String(mode === bar.mode),
+        onclick: async () => {
+          try {
+            const said = bar.modeSaid;
+            await ask('set_permission_mode', { mode });
+            if (bar.modeSaid === said) bar.mode = mode; // else it was told, or a newer one
+            sheet.close();
+            drawBar();
+          } catch (error) {
+            sheet.body.append(h('p', { class: 'err' }, withNames(error.message)));
+          }
+        },
+        }, h('span', { class: 'ol' }, h('b', {}, modeText(mode)), h('span', { class: 'd' }, modeText(mode, '_description'))),
+        mode === bar.mode ? icon('check', 'go') : null))),
+      h('p', { class: 'hint' }, ui('mode_hint')),
+    ]);
   }
 
   async function showStats() {
@@ -6023,7 +6061,7 @@ export function conversation(machineId, sessionId) {
           const live = isLiveAgent(a);
           does.set(a.id, h('p', { class: 'd' }, [a.lastStep?.label || a.lastStep?.text || a.label, a.activeTool ? `running ${a.activeTool}` : ''].filter(Boolean).join(' · ')));
           return h('li', { class: live ? 'live' : '' },
-            h('div', { class: 'rh' }, h('b', {}, a.agent || a.id), h('span', { class: `st ${live ? 'working' : a.status === 'failed' ? 'error' : 'on'}` }, a.status)),
+            h('div', { class: 'rh' }, h('b', {}, shownAgent(a.agent) || a.id), h('span', { class: `st ${live ? 'working' : a.status === 'failed' ? 'error' : 'on'}` }, a.status)),
             does.get(a.id),
             h('p', { class: 'meta' }, [a.model && withNames(a.model), a.thinking, a.turns != null ? `${a.turns} turns` : '', a.toolCalls != null ? `${a.toolCalls} tools` : '',
               // 0 while it works is one not known yet, as in the app.
@@ -6066,7 +6104,7 @@ export function conversation(machineId, sessionId) {
             h('div', { class: 'rh' }, h('b', {}, j.label || j.id), h('span', { class: `st ${live ? 'working' : j.exitCode && j.exitCode !== 0 ? 'error' : 'on'}` }, j.exitCode != null && !live ? `${j.status} · ${typeof j.exitCode === 'object' ? JSON.stringify(j.exitCode) : j.exitCode}` : j.status)),
             h('p', { class: 'meta' }, [validTime(j.startedAt) ? `started ${ago(j.startedAt)} ago` : '', validTime(j.endedAt) ? `ended ${ago(j.endedAt)} ago` : ''].filter(Boolean).join(' · ')),
             h('div', { class: 'acts' },
-              h('button', { class: 'btn sec small', type: 'button', onclick: async () => {
+              offers('get_job_output') ? h('button', { class: 'btn sec small', type: 'button', onclick: async () => {
                 out.hidden = !out.hidden;
                 if (out.hidden) return;
                 out.replaceChildren(h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading output…'));
@@ -6076,8 +6114,8 @@ export function conversation(machineId, sessionId) {
                 } catch (error) {
                   out.replaceChildren(h('p', { class: 'err' }, error.message));
                 }
-              } }, 'Output'),
-              live ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {
+              } }, 'Output') : null,
+              live && offers('cancel_job') ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {
                 e.currentTarget.disabled = true;
                 try {
                   await ask('cancel_job', { id: j.id });

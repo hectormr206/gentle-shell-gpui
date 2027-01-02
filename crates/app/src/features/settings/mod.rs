@@ -19,6 +19,7 @@ mod browser;
 mod bug_report;
 mod changelog;
 mod claude;
+mod cursors;
 mod devices;
 mod diagnostics;
 mod dictation;
@@ -45,6 +46,7 @@ mod remote;
 mod runs_on;
 mod services;
 mod shell_config;
+pub(crate) mod shell_install;
 mod shell_status;
 mod sign_ins;
 mod snapshot;
@@ -123,6 +125,7 @@ pub struct SettingsView {
     shell_update: upgrade::ShellUpdateUiState,
     /// Re-render as this app's own update moves along.
     _app_update: Subscription,
+    _cursors: Subscription,
     /// Notification configuration write feedback.
     notifications: notifications::NotificationUiState,
     /// Setup & requirements: the onboarding checklist, embedded.
@@ -268,6 +271,8 @@ impl SettingsView {
         let setup_sub = cx.subscribe(&setup, |_, _, event, cx| {
             cx.emit(SettingsEvent::Setup(event.clone()));
         });
+        // Models › Sign-ins shows the subscriptions it finds.
+        cx.observe(&setup, |_, _, cx| cx.notify()).detach();
         let mut this = Self {
             cwd,
             tab_layout,
@@ -324,6 +329,11 @@ impl SettingsView {
             background: background::BackgroundUiState::default(),
             shell_update: upgrade::ShellUpdateUiState::default(),
             _app_update: cx.observe_global::<app_update::AppUpdate>(|_, cx| cx.notify()),
+            _cursors: cx.observe_global::<crate::features::cursors::Cursors>(|this, cx| {
+                if this.page == SettingsPage::AppearanceThemes {
+                    cx.notify();
+                }
+            }),
             notifications: notifications::NotificationUiState::default(),
             setup,
             _setup: setup_sub,
@@ -523,6 +533,7 @@ impl SettingsView {
         self.shell_config_changed(cx);
         self.background_changed(cx);
         self.sign_ins_changed(cx);
+        self.adopt_antigravity(cx);
         self.telemetry_changed(cx);
         self.dictation_changed(cx);
     }
@@ -530,8 +541,11 @@ impl SettingsView {
     /// Show what the active tab's Gentle Shell reported over what the files
     /// said; whatever it does not serve keeps the files' read.
     fn adopt_shell(&mut self, cx: &mut Context<Self>) {
+        let subscription = self.subscription_tab_here(cx);
         if let Some(snapshot) = self.snapshot.as_mut() {
-            if let Some(state) = self
+            if subscription {
+                snapshot.persona = Some(pi_rpc::harness::binaries::chosen_persona().into());
+            } else if let Some(state) = self
                 .shell_config
                 .state(pi_rpc::desktop_rpc::ConfigStore::Persona)
             {
@@ -553,6 +567,7 @@ impl SettingsView {
             }
         }
         self.adopt_sign_ins(cx);
+        self.adopt_antigravity(cx);
         cx.notify();
     }
 
