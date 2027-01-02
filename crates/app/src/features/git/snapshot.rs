@@ -343,9 +343,9 @@ mod tests {
         let second = super::super::tests::stat_dirty_repo("index-second").unwrap();
         let third = super::super::tests::stat_dirty_repo("index-third").unwrap();
         // Only a blocked read may reach this. The waits below cover up to seven
-        // sequential Git runs; in the full suite on Windows one has taken more
-        // than 5 s.
-        let timeout = Duration::from_secs(60);
+        // sequential Git runs, each cut off at `passive_git`'s budget, 20 s
+        // under test.
+        let timeout = Duration::from_secs(150);
         let progress = std::thread::scope(|threads| {
             let (checking, blocked) = mpsc::channel();
             let mut releases = Vec::new();
@@ -420,6 +420,7 @@ mod tests {
                 let (selected, joined) = std::sync::mpsc::channel();
                 INVENTORIES.release_on_request(key, top, selected);
                 reader = Some(threads.spawn(|| observe(opened, None)));
+                // It runs Git twice before, each within 20 s.
                 joined
                     .recv_timeout(std::time::Duration::from_secs(60))
                     .unwrap();
