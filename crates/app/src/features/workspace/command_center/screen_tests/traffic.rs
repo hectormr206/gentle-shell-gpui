@@ -1813,3 +1813,95 @@ fn the_panel_has_the_notes_that_fit(cx: &mut TestAppContext) {
     assert_eq!(home.bounds("command-center-hint"), hint);
     assert_eq!(home.frames(), 0);
 }
+
+/// A session of Claude is written to by the id Claude knows it by, until its
+/// tab shows another one.
+#[gpui::test]
+fn claudes_sessions_are_known_by_claudes_own_id(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    let state = json!({"sessionId": "s2", "nativeSessionId": "n2"});
+    let snapshot = json!({"type": SNAPSHOT, "messages": [], "state": state});
+    home.feed(TWO, [event(snapshot)]);
+    let mut writes = |id: &str| {
+        let args = json!({"to": "Two", "message": "Go on"});
+        home.calls(ONE, "SendMessage", args);
+        let about = json!({"messageId": id, "recipientSessionId": "n2", "recipientLabel": "Far"});
+        home.gets(ONE, "SendMessage", about);
+        let last = home.latest();
+        home.attached_to(TWO, "s7", json!([]));
+        last
+    };
+    let (known, gone) = (writes("m1"), writes("m2"));
+    assert!(known.contains("Two") && !known.contains("Far"), "{known}");
+    assert!(gone.contains("Far"), "{gone}");
+}
+
+/// Two of Claude's sessions have the same name, so who wrote can't tell which
+/// one got it: that one does, whichever tells it first.
+#[gpui::test]
+fn who_got_it_says_what_who_wrote_could_not(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    // The line is drawn for the one chosen.
+    home.target("command-center-target-0");
+    for (n, (id, writes_first)) in [("m1", true), ("m2", false)].into_iter().enumerate() {
+        let text = format!("Go on {n}");
+        let wrote = |home: &mut Home| {
+            home.calls(ONE, "SendMessage", json!({"to": "Twins", "message": text}));
+            let about = json!({"messageId": id, "recipientSessionId": "Twins",
+                "recipientLabel": "Twins"});
+            home.gets(ONE, "SendMessage", about);
+        };
+        let got = |home: &mut Home| {
+            let about = json!({"correlationId": id, "senderSessionId": "s1", "message": text});
+            home.hears(TWO, "gentle-agents.orchestrator-message", &text, about);
+        };
+        if writes_first {
+            wrote(&mut home);
+            let last = home.latest();
+            assert!(last.contains("Twins"), "{last}");
+            got(&mut home);
+        } else {
+            got(&mut home);
+            wrote(&mut home);
+        }
+        let last = home.latest();
+        assert!(last.contains("Two") && last.contains(&text), "{last}");
+        assert!(!last.contains("Twins"), "{last}");
+        assert!(home.shows("command-center-arrow-0"));
+        assert!(!home.shows("command-center-arrow-1"));
+    }
+}
+
+/// An app opened on a folder shows a tab first: what its sessions told each
+/// other before the Command center was ever opened is there when it is. So is
+/// what one that came after the first message got.
+#[gpui::test]
+fn what_was_told_before_it_was_ever_opened_has_its_arrow(cx: &mut TestAppContext) {
+    let mut home = Home::pair(cx);
+    home.at_tab(11);
+    home.workspace
+        .update(&mut home.cx, |ws, _| ws.command_center = None);
+    home.writes("The memory code is yours", "s2", "m1");
+    let there = vec![listed("far", Activity::Idle, Some("/srv/app"))];
+    let served = serve(Vec::new(), there, &mut home.cx);
+    let key = SessionKey::Detached {
+        machine: served.1.fingerprint.clone(),
+        session: "far".into(),
+    };
+    let far = act(&home.workspace, &mut home.cx, |ws, window, cx| {
+        ws.open_by_key(&key, window, cx);
+        ws.active_session().unwrap()
+    });
+    home.agents.push(far);
+    home.attached_to(FAR, "s4", json!([]));
+    home.writes("The docs are yours", "s4", "m2");
+    let shown = home
+        .workspace
+        .read_with(&home.cx, |ws, _| ws.home.is_some());
+    assert!(!shown, "the tab is still shown");
+    home.back_home();
+    home.target("command-center-target-0");
+    assert_eq!(home.latest(), "One to far: The docs are yours");
+    assert!(home.shows("command-center-arrow-0"));
+    assert!(home.shows("command-center-arrow-1"));
+}

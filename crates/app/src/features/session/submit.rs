@@ -94,7 +94,7 @@ impl SessionView {
         // A send while recording cuts the transcription: the recognized text
         // commits over the provisional region and submits once its decode
         // lands. A second send while the cut awaits starts nothing.
-        if self.dictating() {
+        if self.dictating(cx) {
             self.voice_send_cut(cx);
             return;
         }
@@ -334,6 +334,7 @@ impl SessionView {
         let draft = Message::new(written, attached);
         // What the prompt says: the text, then where the agent reads the files.
         let message = self.prompt_message(&text, &draft.attached.files);
+        self.star_prompt_sent(cx);
         self.send_prompt_with(message, draft, cx);
         cx.notify();
     }

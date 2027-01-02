@@ -1384,6 +1384,10 @@ const sessionName = (machine, id) => {
   return session ? sessionTitle(session) : ui('this_session');
 };
 
+// The session just closed from its conversation, by its `key`, until the next
+// Command center: its card isn't opened again there. Its machine may still list it.
+let justClosed = null;
+
 // Leave this screen for the one it was opened from.
 function goBack() {
   if (history.state?.from) history.back();
@@ -3492,6 +3496,8 @@ export function center(was) {
   };
   const screenOf = centerScreen;
   cards = globalThis.history?.state?.cards || [];
+  if (cards.length && key(cards[0].machine, cards[0].session) === justClosed) openCards([]);
+  justClosed = null;
   if (cards.length) {
     // Back from a conversation opened in it: the card as it was.
     const { machine, session, agent, one } = cards.at(-1);
@@ -3695,7 +3701,7 @@ export function toolLine(item) {
   }
   const line = (v) => (typeof v === 'string' ? firstLine(v) : '');
   const subject = PATH_TOOLS.has(item.name) ? basename(toolSubject(item.name, a))
-    : item.name === 'subagent_run' ? line(a.label) || line(a.prompt) || line(a.task) || line(a.agent)
+    : item.name === 'subagent_run' ? line(a.label) || line(a.prompt) || line(a.task) || line(shownAgent(a.agent))
       : toolSubject(item.name, a);
   return { name: toolTitle(item.name), subject, result };
 }
@@ -3997,18 +4003,24 @@ function sentFiles(paths) {
 // How the desktop shows an extension's message (`customType`, `details`):
 // its title, a badge with its tone, and whether its text is markdown, read
 // from the top, or read from the end (a job's output).
+/** An agent as people read it: Gentle Shell's own by its job (`Verify` for `gentle-ai-verify`). */
+export function shownAgent(agent) {
+  const job = typeof agent === 'string' && agent.startsWith('gentle-ai-') ? agent.slice('gentle-ai-'.length) : '';
+  return job ? job[0].toUpperCase() + job.slice(1) : agent;
+}
+
 export function customLook(kind, details) {
   const d = details && typeof details === 'object' ? details : {};
   switch (kind) {
     case 'gentle-agents.result': {
       const a = d.gentleAgents || {};
       const status = typeof a.status === 'string' ? a.status : '';
-      return { title: a.agent || 'Agent answer', badge: status.replace(/_/g, ' '), tone: !status || status === 'completed' ? 'ok' : 'bad', body: 'markdown' };
+      return { title: shownAgent(a.agent) || 'Agent answer', badge: status.replace(/_/g, ' '), tone: !status || status === 'completed' ? 'ok' : 'bad', body: 'markdown' };
     }
     case 'gentle-agents.message':
     case 'gentle-agents.orchestrator-message': {
       const agent = d.gentleAgents?.agent;
-      return { title: agent ? `Message from ${agent}` : 'Message', badge: '', tone: 'info', body: 'head' };
+      return { title: agent ? `Message from ${shownAgent(agent)}` : 'Message', badge: '', tone: 'info', body: 'head' };
     }
     case 'gentle-jobs.notice': {
       const j = d.gentleJobs || {};
@@ -5619,6 +5631,7 @@ export function conversation(machineId, sessionId) {
       await request('api/close', { machine: machineId, session: sessionId });
       if (left) return;
       sheet.close();
+      justClosed = key(machineId, sessionId);
       goBack();
     });
   }
@@ -5966,26 +5979,22 @@ export function conversation(machineId, sessionId) {
   }
 
   function showModes() {
-    const antigravity = (bar.model || c.state?.model)?.provider === 'antigravity';
     const sheet = openSheet(ui('details_permissions'), [
-      h('div', { class: 'opts', role: 'radiogroup', 'aria-label': ui('details_permissions') }, MODES.map((mode) => {
-        const lacks = antigravity && mode === 'super-yolo';
-        return h('button', {
-          class: 'opt compact', type: 'button', role: 'radio', 'aria-checked': String(mode === bar.mode), disabled: lacks,
-          onclick: async () => {
-            try {
-              const said = bar.modeSaid;
-              await ask('set_permission_mode', { mode });
-              if (bar.modeSaid === said) bar.mode = mode; // else it was told, or a newer one
-              sheet.close();
-              drawBar();
-            } catch (error) {
-              sheet.body.append(h('p', { class: 'err' }, withNames(error.message)));
-            }
-          },
-        }, h('span', { class: 'ol' }, h('b', {}, modeText(mode)), h('span', { class: 'd' }, modeText(mode, lacks ? '_lacks' : '_description'))),
-        mode === bar.mode ? icon('check', 'go') : null);
-      })),
+      h('div', { class: 'opts', role: 'radiogroup', 'aria-label': ui('details_permissions') }, MODES.map((mode) => h('button', {
+        class: 'opt compact', type: 'button', role: 'radio', 'aria-checked': String(mode === bar.mode),
+        onclick: async () => {
+          try {
+            const said = bar.modeSaid;
+            await ask('set_permission_mode', { mode });
+            if (bar.modeSaid === said) bar.mode = mode; // else it was told, or a newer one
+            sheet.close();
+            drawBar();
+          } catch (error) {
+            sheet.body.append(h('p', { class: 'err' }, withNames(error.message)));
+          }
+        },
+        }, h('span', { class: 'ol' }, h('b', {}, modeText(mode)), h('span', { class: 'd' }, modeText(mode, '_description'))),
+        mode === bar.mode ? icon('check', 'go') : null))),
       h('p', { class: 'hint' }, ui('mode_hint')),
     ]);
   }
@@ -6059,7 +6068,7 @@ export function conversation(machineId, sessionId) {
           const live = isLiveAgent(a);
           does.set(a.id, h('p', { class: 'd' }, [a.lastStep?.label || a.lastStep?.text || a.label, a.activeTool ? `running ${a.activeTool}` : ''].filter(Boolean).join(' · ')));
           return h('li', { class: live ? 'live' : '' },
-            h('div', { class: 'rh' }, h('b', {}, a.agent || a.id), h('span', { class: `st ${live ? 'working' : a.status === 'failed' ? 'error' : 'on'}` }, a.status)),
+            h('div', { class: 'rh' }, h('b', {}, shownAgent(a.agent) || a.id), h('span', { class: `st ${live ? 'working' : a.status === 'failed' ? 'error' : 'on'}` }, a.status)),
             does.get(a.id),
             h('p', { class: 'meta' }, [a.model && withNames(a.model), a.thinking, a.turns != null ? `${a.turns} turns` : '', a.toolCalls != null ? `${a.toolCalls} tools` : '',
               // 0 while it works is one not known yet, as in the app.
@@ -6102,7 +6111,7 @@ export function conversation(machineId, sessionId) {
             h('div', { class: 'rh' }, h('b', {}, j.label || j.id), h('span', { class: `st ${live ? 'working' : j.exitCode && j.exitCode !== 0 ? 'error' : 'on'}` }, j.exitCode != null && !live ? `${j.status} · ${typeof j.exitCode === 'object' ? JSON.stringify(j.exitCode) : j.exitCode}` : j.status)),
             h('p', { class: 'meta' }, [validTime(j.startedAt) ? `started ${ago(j.startedAt)} ago` : '', validTime(j.endedAt) ? `ended ${ago(j.endedAt)} ago` : ''].filter(Boolean).join(' · ')),
             h('div', { class: 'acts' },
-              h('button', { class: 'btn sec small', type: 'button', onclick: async () => {
+              offers('get_job_output') ? h('button', { class: 'btn sec small', type: 'button', onclick: async () => {
                 out.hidden = !out.hidden;
                 if (out.hidden) return;
                 out.replaceChildren(h('p', { class: 'loading' }, icon('spin', 'spin'), 'Loading output…'));
@@ -6112,8 +6121,8 @@ export function conversation(machineId, sessionId) {
                 } catch (error) {
                   out.replaceChildren(h('p', { class: 'err' }, error.message));
                 }
-              } }, 'Output'),
-              live ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {
+              } }, 'Output') : null,
+              live && offers('cancel_job') ? h('button', { class: 'btn sec small warn', type: 'button', onclick: async (e) => {
                 e.currentTarget.disabled = true;
                 try {
                   await ask('cancel_job', { id: j.id });

@@ -55,6 +55,7 @@ pub(crate) mod message;
 mod reads;
 mod rpc;
 mod sleep;
+pub(crate) mod star_prompt;
 mod state;
 mod submit;
 pub mod thinking_view;
@@ -343,6 +344,7 @@ pub struct SessionView {
     /// attachment's first one.
     remote_shown: Option<(usize, u64)>,
     composer: Entity<TextareaState>,
+    star_prompt: star_prompt::Prompt,
     /// The composer has the keyboard: its border takes the accent.
     composer_focused: bool,
     /// The draft region voice owns while recording: the live partial text,
@@ -356,9 +358,10 @@ pub struct SessionView {
     /// Voice is writing the composer right now: its own Change events must
     /// not detach the provisional region.
     voice_writing: bool,
-    /// Voice was last asked for by the Command center, for its own input
-    /// ([`Self::lend_voice`]): nothing it hears is for this composer.
-    voice_lent: bool,
+    /// A lent microphone never writes here.
+    voice_lent: Option<voice::Borrower>,
+    voice_peers: Option<voice::Peers>,
+    borrowed: Option<voice::Borrowed>,
     /// The dictation keys went down and haven't come up (see
     /// [`voice::VoiceKeys`]).
     voice_keys: Option<voice::VoiceKeys>,
@@ -553,6 +556,7 @@ impl SessionView {
         });
         // GPUI keeps decoded images until told to drop them.
         cx.on_release(|this, cx| {
+            this.return_voice(cx);
             this.close_lent_voice();
             this.image_cache.release_all(cx);
             for attachment in this.attachments.drain(..) {
@@ -572,6 +576,7 @@ impl SessionView {
                         // Measured before `sync_tokens`: its renumbering is
                         // the app's rewrite, not typing.
                         let edited_len = this.composer.read(cx).value().len();
+                        this.star_activity(window, cx);
                         this.sync_tokens(window, cx);
                         this.voice_provisional_check(cx);
                         this.blow_kiss(edited_len, cx);
@@ -725,11 +730,14 @@ impl SessionView {
             end_remote: false,
             remote_shown: None,
             composer,
+            star_prompt: Default::default(),
             composer_focused: false,
             voice_provisional: Default::default(),
             voice_send_pending: false,
             voice_writing: false,
-            voice_lent: false,
+            voice_lent: None,
+            voice_peers: None,
+            borrowed: None,
             voice_keys: None,
             composer_pulse: None,
             kisses: Vec::new(),
@@ -1023,6 +1031,7 @@ impl SessionView {
     pub fn close_agent(&mut self, cx: &mut App) {
         // Before the close: with another client on the session, it only lets
         // go of this one, whose cancel its server then refuses.
+        self.return_voice(cx);
         self.close_lent_voice();
         if self.keep_running {
             return;

@@ -2529,7 +2529,7 @@ dependencies = [
 
 [[package]]
 name = "gentle-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "hmac",
  "markdown",
@@ -2542,7 +2542,7 @@ dependencies = [
 
 [[package]]
 name = "gentle-shell-gpui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2597,6 +2597,7 @@ dependencies = [
  "webview2-com",
  "wgpu",
  "windows 0.62.2",
+ "windows-registry",
  "wry",
  "x11rb",
  "zip",
@@ -2604,7 +2605,7 @@ dependencies = [
 
 [[package]]
 name = "gentle-shell-server"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -6512,7 +6513,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rpc"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "async-channel",

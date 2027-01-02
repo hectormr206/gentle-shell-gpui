@@ -82,7 +82,7 @@ Gentle Shell's own variables (`GENTLE_PI_CONFIG_HOME`, `GENTLE_SHELL_NO_AUTO_SET
 On startup (at most every 6 hours) the app checks this repo's GitHub releases and shows an **Update** pill in the title bar when a newer version exists. Configuration → App shows the current version and has Check for updates, Release notes, **Download & install** and Skip this version. Nothing installs without your click; the download is verified against the release's `SHA256SUMS` first. Then **Restart now** saves your workspaces, quits and opens the new version.
 
 - macOS: the `.app` is replaced in place; if its folder isn't writable (e.g. `/Applications` without permission) the app says so. Builds run with `cargo run` don't self-update.
-- Windows: the old files are kept as `*.old` (`gentle-shell-gpui.exe.old`) until the next start.
+- Windows: the old files are kept as `*.old` (`gentle-shell-gpui.exe.old`) until the next start. The next start also corrects the version in Settings → Apps → Installed apps, which only Setup writes otherwise.
 - Linux: the binary is replaced in place, keeping its permissions.
 
 The check cache and the skipped version are in `<data dir>/gentle-shell-gpui/app-update.json`.
@@ -111,6 +111,6 @@ Cut a release:
 2. Optional dry run: Actions → Release → Run workflow. It builds all four targets and uploads the assets and `SHA256SUMS` as an artifact without publishing.
 3. `git tag v0.2.0 && git push origin main v0.2.0`. The Release workflow checks the tag against the workspace version, builds macOS (arm64 and x86_64), Windows and Linux, writes `SHA256SUMS` and publishes the GitHub release with generated notes. A version with `-` (`0.2.0-rc.1`) is a prerelease.
 
-Assets: `gentle-shell-gpui-<v>-macos-aarch64.dmg` / `.zip` and `…-macos-x86_64.dmg` / `.zip` (the same ad-hoc signed `Gentle Shell.app`: the DMG to install by dragging, the zip for the in-app updater), `…-windows-x86_64-setup.exe` (the installer) and `…-windows-x86_64.zip` (the bare exe, for the in-app updater), `…-linux-x86_64.tar.gz` (binary, `.desktop`, icon) and `SHA256SUMS`. The in-app updater relies on these names.
+Assets: `gentle-shell-gpui-<v>-macos-aarch64.dmg` / `.zip` and `…-macos-x86_64.dmg` / `.zip` (the same ad-hoc signed `Gentle Shell.app`: the DMG to install by dragging, the zip for the in-app updater), `…-windows-x86_64-setup.exe` (the installer) and `…-windows-x86_64.zip` (the app, its server and the pseudoconsole, for the in-app updater), `…-linux-x86_64.tar.gz` (binary, `.desktop`, icon), the `gentle-shell-server-<v>-…` archives with their `install.sh` and `install.ps1`, and `SHA256SUMS`. The in-app updater relies on these names.
 
 <p align="right"><a href="#top">Back to top ↑</a></p>
